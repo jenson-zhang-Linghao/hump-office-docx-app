@@ -1,0 +1,393 @@
+#include "layout/table/TableLayout.h"
+#include "editor/qt/PictureObject.h"
+#include "layout/QtTextGeometry.h"
+#include "model/table/Table.h"
+#include "layout/table/TableWidths.h"
+
+#include <QAbstractTextDocumentLayout>
+#include <QFontMetricsF>
+#include <QPainter>
+#include <QTextBlock>
+#include <QTextBoundaryFinder>
+#include <QTextDocumentFragment>
+#include <QTextTable>
+#include <QtMath>
+#include <algorithm>
+#include <vector>
+
+void TableLayout::appendPreviewCell(QTextCursor &cursor, const TableCell &cell, qreal width,
+                                    qreal pageBodyHeight)
+{
+    bool reuseBlock = true;
+    for (const auto &content : cell.content.blocks) {
+        if (const auto *nested = std::get_if<std::shared_ptr<const Table>>(&content)) {
+            auto *table = appendPreview(cursor, **nested, width, pageBodyHeight);
+            cursor.setPosition(table->lastPosition() + 1);
+            reuseBlock = true;
+            continue;
+        }
+        const auto *protect = std::get_if<ProtectedBlock>(&content);
+        const auto &paragraph = protect ? protect->placeholder : std::get<Paragraph>(content);
+        const auto format = m_geometry.paragraph(paragraph.format);
+        if (reuseBlock) {
+            cursor.setBlockFormat(format);
+            // The first block of a table cell shares its character format with the cell marker.
+            cursor.setCharFormat(paragraph.textFormat);
+        } else {
+            cursor.insertBlock(format, paragraph.textFormat);
+        }
+        reuseBlock = false;
+        for (const auto &run : paragraph.runs) {
+            if (run.picture) {
+                const auto usable = width - paragraph.format.leftMargin() - paragraph.format.rightMargin();
+                PictureObject::insert(cursor, run.picture, run.format, QSizeF(qMax(1.0, usable), pageBodyHeight), true);
+            } else {
+                cursor.insertText(run.text, run.format);
+            }
+        }
+    }
+}
+
+class TableCellRenderer final : public QObject, public QTextObjectInterface
+{
+    Q_OBJECT
+    Q_INTERFACES(QTextObjectInterface)
+
+public:
+    explicit TableCellRenderer(QTextDocument &owner) : QObject(&owner)
+    {
+        owner.documentLayout()->registerHandler(ObjectType, this);
+    }
+
+    void insert(QTextCursor &cursor, std::unique_ptr<QTextDocument> content,
+                const QTextTableCellFormat &cell, qreal height)
+    {
+        const qreal usable = qMax(0.0, height - cell.topPadding() - cell.bottomPadding());
+        const qreal extra = qMax(0.0, usable - content->size().height());
+        const qreal align = cell.verticalAlignment() == QTextCharFormat::AlignBottom ? extra
+            : cell.verticalAlignment() == QTextCharFormat::AlignMiddle ? extra / 2 : 0;
+        const QSizeF size(content->textWidth(), usable);
+        m_cells.push_back({std::move(content), size, {cell.leftPadding(), cell.topPadding()}, align, height});
+        QTextCharFormat object;
+        object.setObjectType(ObjectType);
+        object.setFontPointSize(1);
+        object.setProperty(CellId, int(m_cells.size() - 1));
+        cursor.insertText(QString(QChar::ObjectReplacementCharacter), object);
+    }
+
+    QSizeF intrinsicSize(QTextDocument *, int, const QTextFormat &format) override
+    {
+        return {1, m_cells.at(format.intProperty(CellId)).height};
+    }
+
+    void drawObject(QPainter *painter, const QRectF &rectangle, QTextDocument *,
+                    int, const QTextFormat &format) override
+    {
+        const auto &cell = m_cells.at(format.intProperty(CellId));
+        painter->save();
+        painter->translate(rectangle.topLeft() + cell.inset);
+        painter->setClipRect(QRectF(QPointF(), cell.visible), Qt::IntersectClip);
+        painter->translate(0, cell.align);
+        QAbstractTextDocumentLayout::PaintContext context;
+        cell.content->documentLayout()->draw(painter, context);
+        painter->restore();
+    }
+
+private:
+    static constexpr int ObjectType = QTextFormat::UserObject + 1;
+    static constexpr int CellId = QTextFormat::UserProperty + 6;
+    struct Cell
+    {
+        std::unique_ptr<QTextDocument> content;
+        QSizeF visible;
+        QPointF inset;
+        qreal align;
+        qreal height;
+    };
+    std::vector<Cell> m_cells;
+};
+
+std::unique_ptr<QTextDocument> TableLayout::measureCell(const TableCell &cell, const QTextDocument &tableDocument,
+                                                       qreal width, qreal pageBodyHeight) const
+{
+    auto content = std::make_unique<QTextDocument>();
+    content->setUndoRedoEnabled(false);
+    content->setDefaultFont(tableDocument.defaultFont());
+    content->setDefaultTextOption(tableDocument.defaultTextOption());
+    content->setUseDesignMetrics(tableDocument.useDesignMetrics());
+    content->setDocumentMargin(0);
+    content->documentLayout()->setPaintDevice(tableDocument.documentLayout()->paintDevice());
+    content->setTextWidth(qMax(1.0, width - cell.format.leftPadding() - cell.format.rightPadding()));
+    QTextCursor cursor(content.get());
+    cursor.beginEditBlock();
+    TableLayout layout(m_geometry);
+    layout.appendPreviewCell(cursor, cell, content->textWidth(), pageBodyHeight);
+    cursor.endEditBlock();
+    return content;
+}
+
+QTextTable *TableLayout::appendPreview(QTextCursor &cursor, const Table &preview, qreal availableWidth,
+                                       qreal pageBodyHeight)
+{
+    if (!m_previewRenderer)
+        m_previewRenderer = new TableCellRenderer(*cursor.document());
+    auto &renderer = *m_previewRenderer;
+    auto format = preview.format;
+    const auto alignment = format.alignment();
+    const qreal indent = alignment == Qt::AlignLeft && preview.indent.type() != QTextLength::VariableLength
+        ? qBound(0.0, preview.indent.value(availableWidth), availableWidth / 2) : 0;
+    availableWidth = qMax(1.0, availableWidth - indent);
+    const qreal requested = format.width().type() == QTextLength::VariableLength ? 0
+        : format.width().value(availableWidth);
+    QList<qreal> widths;
+    for (const auto &column : preview.columns) {
+        const auto width = column.preferredWidth;
+        widths.append(width.type() == QTextLength::VariableLength ? column.gridWidth
+            : width.value(requested > 0 ? requested : availableWidth));
+    }
+    qreal total = 0;
+    qreal known = 0;
+    int knownCount = 0;
+    for (const auto width : widths) {
+        if (width > 0) {
+            known += width;
+            ++knownCount;
+        }
+    }
+    const qreal fallback = knownCount ? known / knownCount : availableWidth / widths.size();
+    for (const auto width : widths)
+        total += width > 0 ? width : fallback;
+    const qreal fitted = qBound(1.0, requested > 0 ? requested : total, availableWidth);
+    // Anchor the table to the section's content area, including for right and center alignment.
+    const qreal offset = alignment == Qt::AlignRight ? availableWidth - fitted
+        : alignment == Qt::AlignHCenter ? (availableWidth - fitted) / 2 : indent;
+    format.setAlignment(Qt::AlignLeft);
+    format.setLeftMargin(offset);
+    format.setWidth(QTextLength(QTextLength::FixedLength, fitted + offset));
+    QList<QTextLength> columns;
+    for (const auto width : widths)
+        columns.append(QTextLength(QTextLength::PercentageLength, (width > 0 ? width : fallback) * 100 / total));
+    format.setColumnWidthConstraints(columns);
+    const auto cellWidth = [&](const TableCell &cell) {
+        qreal width = 0;
+        for (int column = cell.column; column < cell.column + cell.columnSpan; ++column)
+            width += columns.at(column).value(fitted);
+        return width;
+    };
+
+    const bool hasRowRules = std::any_of(preview.rows.cbegin(), preview.rows.cend(),
+        [](const TableRow &row) { return row.heightRule != TableRowHeightRule::Auto || row.keepOnPage; });
+    struct CellLayout
+    {
+        int row;
+        const TableCell &cell;
+        std::unique_ptr<QTextDocument> content;
+    };
+    std::vector<CellLayout> cells;
+    const int rowCount = int(preview.rows.size());
+    QList<qreal> rowHeights(rowCount, 0);
+    QList<int> coveredColumns(rowCount, 0);
+    QList<bool> verticalMerges(rowCount, false);
+    for (int row = 0; row < rowCount; ++row) {
+        const auto &rule = preview.rows.at(row);
+        for (const auto &cell : rule.cells) {
+            auto &layout = cells.emplace_back(CellLayout{row, cell, {}});
+            if (!hasRowRules)
+                continue;
+            coveredColumns[row] += cell.columnSpan;
+            if (cell.rowSpan > 1) {
+                std::fill(verticalMerges.begin() + row, verticalMerges.begin() + row + cell.rowSpan, true);
+                continue;
+            }
+            if (rule.heightRule == TableRowHeightRule::Auto && !rule.keepOnPage && row >= preview.headerRows)
+                continue;
+            layout.content = measureCell(cell, *cursor.document(), cellWidth(cell), pageBodyHeight);
+            const qreal height = layout.content->size().height() + cell.format.topPadding() + cell.format.bottomPadding();
+            rowHeights[row] = qMax(rowHeights.at(row), height);
+        }
+    }
+    qreal headerHeight = 0;
+    if (hasRowRules) {
+        for (int row = 0; row < rowCount; ++row) {
+            const auto &rule = preview.rows.at(row);
+            if (rule.heightRule == TableRowHeightRule::Exact && !verticalMerges.at(row))
+                rowHeights[row] = rule.height;
+            else if (rule.heightRule == TableRowHeightRule::Minimum)
+                rowHeights[row] = qMax(rule.height, rowHeights.at(row));
+            if (row < preview.headerRows)
+                headerHeight += rowHeights.at(row);
+        }
+    }
+    auto *table = cursor.insertTable(rowCount, int(columns.size()), m_geometry.table(format));
+    for (const auto &entry : cells) {
+        if (entry.cell.rowSpan > 1 || entry.cell.columnSpan > 1)
+            table->mergeCells(entry.row, entry.cell.column, entry.cell.rowSpan, entry.cell.columnSpan);
+    }
+    for (auto &[row, entry, content] : cells) {
+        auto cell = table->cellAt(row, entry.column);
+        auto cellFormat = entry.format;
+        auto text = cell.firstCursorPosition();
+        if (content) {
+            const auto &rule = preview.rows.at(row);
+            const qreal height = rowHeights.at(row);
+            const qreal available = pageBodyHeight - (row < preview.headerRows ? 0 : headerHeight);
+            const bool exact = rule.heightRule == TableRowHeightRule::Exact;
+            const bool keep = rule.keepOnPage && coveredColumns.at(row) == columns.size();
+            if ((exact || keep) && !verticalMerges.at(row) && height + 1 < available) {
+                cellFormat.setPadding(0);
+                cellFormat.setVerticalAlignment(QTextCharFormat::AlignNormal);
+                cell.setFormat(m_geometry.cell(cellFormat));
+                renderer.insert(text, std::move(content), entry.format, height);
+                continue;
+            }
+            if (rule.heightRule == TableRowHeightRule::Minimum) {
+                const qreal natural = content->size().height() + cellFormat.topPadding() + cellFormat.bottomPadding();
+                const qreal extra = qMax(0.0, rule.height - natural);
+                const qreal top = cellFormat.verticalAlignment() == QTextCharFormat::AlignBottom ? extra
+                    : cellFormat.verticalAlignment() == QTextCharFormat::AlignMiddle ? extra / 2 : 0;
+                cellFormat.setTopPadding(cellFormat.topPadding() + top);
+                cellFormat.setBottomPadding(cellFormat.bottomPadding() + extra - top);
+            }
+        }
+        cell.setFormat(m_geometry.cell(cellFormat));
+        const qreal usable = cellWidth(entry) - cellFormat.leftPadding() - cellFormat.rightPadding()
+            - (cellFormat.leftBorder() + cellFormat.rightBorder()) / 2;
+        appendPreviewCell(text, entry, qMax(1.0, usable), pageBodyHeight);
+    }
+    return table;
+}
+
+namespace {
+
+qreal editableCellTextHeight(const QTextTableCell &cell, const QTextDocument &document, qreal width)
+{
+    QTextDocument contents;
+    contents.setUndoRedoEnabled(false);
+    contents.setDocumentMargin(0);
+    contents.setDefaultFont(document.defaultFont());
+    contents.setDefaultTextOption(document.defaultTextOption());
+    contents.setUseDesignMetrics(document.useDesignMetrics());
+    contents.documentLayout()->setPaintDevice(document.documentLayout()->paintDevice());
+    contents.setTextWidth(width);
+    PictureObject::registerRenderer(contents);
+
+    auto selected = cell.firstCursorPosition();
+    const auto paragraph = selected.blockFormat();
+    const auto character = selected.blockCharFormat();
+    selected.setPosition(cell.lastPosition(), QTextCursor::KeepAnchor);
+    QTextCursor copy(&contents);
+    copy.insertFragment(QTextDocumentFragment(selected));
+    copy.setPosition(0);
+    copy.setBlockFormat(paragraph);
+    copy.setBlockCharFormat(character);
+    return contents.size().height();
+}
+
+}
+
+QTextTable *TableLayout::appendEditable(QTextCursor &cursor, const QTextTable &source, qreal width, qreal em,
+                                        const CellWriter &writeCell) const
+{
+    auto format = source.format();
+    const auto widths = TableWidths::fit(source, width);
+    format.setLeftMargin(widths.left);
+    format.setRightMargin(widths.right);
+    format.setWidth(QTextLength(QTextLength::FixedLength, widths.content + widths.left + widths.right));
+    format.setColumnWidthConstraints(widths.columns);
+    auto *table = cursor.insertTable(source.rows(), source.columns(), m_geometry.table(format));
+    for (int row = 0; row < source.rows(); ++row) {
+        for (int column = 0; column < source.columns(); ++column) {
+            const auto cell = source.cellAt(row, column);
+            if (cell.row() == row && cell.column() == column && (cell.rowSpan() > 1 || cell.columnSpan() > 1))
+                table->mergeCells(row, column, cell.rowSpan(), cell.columnSpan());
+        }
+    }
+    for (int row = 0; row < source.rows(); ++row) {
+        for (int column = 0; column < source.columns(); ++column) {
+            const auto from = source.cellAt(row, column);
+            if (from.row() != row || from.column() != column)
+                continue;
+            auto to = table->cellAt(row, column);
+            auto cell = from.format().toTableCellFormat();
+            const qreal columnWidth = widths.widthOf(column, from.columnSpan());
+            // Large fixed padding makes Qt grow narrow columns beyond the page margins.
+            const qreal borders = qCeil((cell.leftBorder() + cell.rightBorder()) / 2);
+            const qreal paddingLimit = qMax(0.0, (columnWidth - borders - em) / 2);
+            const qreal leftPadding = qMin(paddingLimit, cell.hasProperty(QTextFormat::TableCellLeftPadding)
+                ? cell.leftPadding() : format.cellPadding());
+            const qreal rightPadding = qMin(paddingLimit, cell.hasProperty(QTextFormat::TableCellRightPadding)
+                ? cell.rightPadding() : format.cellPadding());
+            cell.setLeftPadding(leftPadding);
+            cell.setRightPadding(rightPadding);
+            const qreal textWidth = qMax(1.0, columnWidth - leftPadding - rightPadding - borders);
+            to.setFormat(m_geometry.cell(cell));
+            auto text = to.firstCursorPosition();
+            writeCell(text, from, to, textWidth);
+            const qreal minimumHeight = cell.doubleProperty(TableCellMinimumHeight);
+            if (minimumHeight > 0 && from.rowSpan() == 1) {
+                const auto naturalHeight = editableCellTextHeight(to, *cursor.document(), textWidth)
+                    + cell.topPadding() + cell.bottomPadding() + qCeil((cell.topBorder() + cell.bottomBorder()) / 2);
+                // Keep text reachable in the editor even when it outgrows an
+                // exact Word row. The DOCX writer retains the original rule.
+                const qreal extra = qMax(0.0, minimumHeight - naturalHeight);
+                const qreal above = cell.verticalAlignment() == QTextCharFormat::AlignBottom ? extra
+                    : cell.verticalAlignment() == QTextCharFormat::AlignMiddle ? extra / 2 : 0;
+                cell.setTopPadding(cell.topPadding() + above);
+                cell.setBottomPadding(cell.bottomPadding() + extra - above);
+                to.setFormat(m_geometry.cell(cell));
+            }
+        }
+    }
+    cursor.setPosition(table->lastPosition() + 1);
+    return table;
+}
+
+QTextCharFormat TableLayout::fitCellGlyphs(QTextCharFormat format, const QString &text, qreal width,
+                              const QFont &defaultFont, const QPaintDevice &device)
+{
+    if (width <= 0 || text.isEmpty())
+        return format;
+    auto font = format.font().resolve(defaultFont);
+    const QFontMetricsF metrics(font, &device);
+    if (metrics.horizontalAdvance(text) <= width)
+        return format;
+    const auto widestGlyph = [&](const QFontMetricsF &measure) {
+        QTextBoundaryFinder finder(QTextBoundaryFinder::Grapheme, text);
+        qreal advance = 0;
+        qsizetype start = 0;
+        for (qsizetype end = finder.toNextBoundary(); end >= 0; end = finder.toNextBoundary()) {
+            advance = qMax(advance, measure.horizontalAdvance(text.mid(start, end - start)));
+            start = end;
+        }
+        return advance;
+    };
+    const qreal advance = widestGlyph(metrics);
+    if (advance <= width)
+        return format;
+    // Preserve the source format while making oversized glyphs fit the displayed column.
+    const int stretch = qMax(1, qFloor((font.stretch() > 0 ? font.stretch() : 100) * width / advance));
+    format.setFontStretch(stretch);
+    font.setStretch(stretch);
+    const qreal stretched = widestGlyph(QFontMetricsF(font, &device));
+    if (stretched > width) {
+        if (font.pixelSize() > 0)
+            format.setProperty(QTextFormat::FontPixelSize, qMax(1, qFloor(font.pixelSize() * width / stretched)));
+        else
+            format.setFontPointSize(qMax(1.0, font.pointSizeF() * width / stretched));
+    }
+    return format;
+}
+
+qreal TableLayout::cellContentWidth(const QTextTable &table, const QTextTableCell &cell) const
+{
+    const auto format = cell.format().toTableCellFormat();
+    const auto columns = table.format().columnWidthConstraints();
+    qreal width = 0;
+    for (int column = cell.column(); column < cell.column() + cell.columnSpan(); ++column)
+        width += columns.value(column).rawValue();
+    const qreal padding = m_geometry.documentLength(format.leftPadding() + format.rightPadding());
+    const qreal borders = qCeil(m_geometry.documentLength(format.leftBorder() + format.rightBorder()) / 2);
+    return m_geometry.documentLength(width) - padding - borders;
+}
+
+#include "TableLayout.moc"

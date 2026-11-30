@@ -1,0 +1,287 @@
+#pragma once
+
+#include "model/style/Numbering.h"
+
+#include "layout/QtTextGeometry.h"
+#include "layout/anchor/AnchorLayout.h"
+#include "model/document/PageSection.h"
+#include "model/inline/WordStream.h"
+#include "model/line/Line.h"
+#include "model/table/Table.h"
+#include <QHash>
+#include <QRectF>
+#include <QTextBlock>
+#include <QTextCursor>
+#include <QTextDocument>
+#include <QTextLayout>
+#include <QTextTable>
+#include <list>
+#include <memory>
+#include <optional>
+#include <vector>
+
+class QPaintDevice;
+class QPainter;
+class QPalette;
+class QTextLine;
+
+class DocumentLayout final : public QObject
+{
+public:
+    struct CellHighlight
+    {
+        int tablePosition;
+        QRect cells;
+
+        bool operator==(const CellHighlight &) const = default;
+    };
+
+    struct TableHandle
+    {
+        int position;
+        QRectF rect;
+    };
+
+    struct TableStroke
+    {
+        QLineF line;
+        QPen pen;
+    };
+
+    struct Page
+    {
+        QSizeF paper;
+        qreal top = 0;
+        int group = -1;
+        int localPage = 0;
+        int section = 0;
+        int pageInSection = 0;
+        qint64 number = 0;
+        QRectF body;
+        qreal horizontalShift = 0;
+        QList<TableHandle> tableHandles;
+        QList<PlacedPicture> pictures;
+        QList<TableStroke> tableDiagonals;
+        QList<TableStroke> tablePageBorders;
+        bool hasTableContinuation = false;
+        QList<QLineF> tableGuides;
+
+        bool hasBody() const { return group >= 0; }
+    };
+
+    struct CursorLocation
+    {
+        int page = 0;
+        QRectF rect;
+    };
+    struct BandText
+    {
+        std::unique_ptr<QTextDocument> document;
+        QString part;
+        bool header;
+    };
+
+    struct Preedit
+    {
+        QTextBlock block;
+        int offset = 0;
+        QString text;
+        // Offsets in formats are relative to the unconfirmed text.
+        QList<QTextLayout::FormatRange> formats;
+    };
+
+    // The editable document and the paint device outlive this layout.
+    DocumentLayout(QTextDocument &body, QPaintDevice &device);
+
+    void setSections(const QList<PageSection> &sections);
+    void setTables(const QList<Table> &tables);
+    void invalidateTableGeometry();
+    void setTableGridlines(bool show);
+    bool tableGridlines() const { return m_tableGridlines; }
+    qreal tableWidthLimit(int position) const;
+    QList<qreal> tableColumnWidths(int position) const;
+    QList<qreal> tableRowHeights(int position, int firstRow, int rows) const;
+    void setNumbering(const Numbering &numbering);
+    void setShowEditingMarks(bool show);
+    void setPreedit(std::optional<Preedit> preedit);
+    const QList<Page> &pages(bool commitParagraph = false) const;
+    qreal widestPage() const;
+    int pageForEditedParagraph(int position) const;
+
+    // Page drawing, caret rectangles and hit tests use unscaled, page-local coordinates.
+    void drawPage(QPainter &painter, int index, const QPalette &palette,
+                  const QList<QTextCursor> &selections = {}, const QBrush &selectionBackground = {}) const;
+    CursorLocation locateCursor(int position, int preeditOffset = 0) const;
+    CursorLocation locateInlinePicture(int position) const;
+    QList<Line> linesForParagraph(int position) const;
+    qreal cellContentWidth(int position) const;
+    void showCellSelection(const QList<CellHighlight> &ranges, const QBrush &background) const;
+    int positionAt(int index, QPointF point, int fallback) const;
+    int verticalPosition(int position, int direction, qreal column, bool byPage = false) const;
+    std::optional<BandText> bandTextAt(int index, QPointF point) const;
+    void moveVisualCursor(QTextCursor &cursor, QTextCursor::MoveOperation operation,
+                          QTextCursor::MoveMode mode) const;
+
+private:
+    struct PositionMapping
+    {
+        // Spacing and wrap breaks exist only in the projected document.
+        struct InsertedCharacter { int source; int projected; };
+
+        int source;
+        int length;
+        // Qt updates the position of a surviving block when earlier text changes.
+        QTextBlock projectedBlock;
+        QTextTable *table = nullptr;
+        int projectedBlockOffset = 0;
+        WordStream words;
+        QList<InsertedCharacter> insertions;
+        int blockFormatIndex = -1;
+        int charFormatIndex = -1;
+        qreal cellWidth = 0;
+        bool hasFloatingPictures = false;
+        bool canPaintLines = false;
+
+        int projectedPosition() const { return table ? table->firstPosition() : projectedBlock.position() + projectedBlockOffset; }
+        int projectedOffset(int offset) const;
+        int sourceOffset(int offset) const;
+    };
+
+    struct PageLine
+    {
+        const PositionMapping *paragraph;
+        int lineInParagraph;
+        QPointF origin;
+    };
+
+    struct LayoutGroup
+    {
+        using Paragraphs = std::list<PositionMapping>;
+
+        std::unique_ptr<QTextDocument> layout;
+        int start = 0;
+        int end = 0;
+        int firstPage = 0;
+        Paragraphs paragraphs;
+        QList<Paragraphs::iterator> paragraphIndex;
+        struct EditableTable { int position; QTextTable *table; qreal availableWidth; };
+        QList<EditableTable> editableTables;
+        QList<QPair<QTextTable *, QTextTableCell>> diagonalCells;
+        QSizeF availableSize;
+        bool hasFloatingPictures = false;
+        bool hasWrappingPictures = false;
+        bool canPaintLines = false;
+        mutable QHash<int, QList<PageLine>> linesByPage;
+        int pageCount = 1;
+
+        QTextDocument &document(QTextDocument &body) const { return layout ? *layout : body; }
+        qsizetype paragraphAt(int position) const;
+        const PositionMapping *mappingAt(int position) const;
+        void appendParagraph(PositionMapping mapping);
+        void invalidateLinesFrom(int page);
+        int project(int position) const;
+        int sourcePosition(int position) const;
+    };
+
+    QTextDocument &m_body;
+    QPaintDevice &m_device;
+    QtTextGeometry m_geometry;
+    struct TextChange { int position; int removed; int added; };
+    struct PageParagraph
+    {
+        std::unique_ptr<QTextLayout> layout;
+        PositionMapping mapping;
+        int group;
+        int page;
+        int oldProjectedStart;
+        int oldProjectedLength;
+        QPointF origin;
+
+        int sourcePosition(qreal x, qreal y) const;
+        int sourceOffset(int offset) const;
+        CursorLocation caret(int position, int preeditOffset = 0) const;
+    };
+    struct PreeditPreview
+    {
+        static constexpr qreal Padding = 3;
+        std::unique_ptr<QTextLayout> layout;
+        int page;
+        QRectF rect;
+    };
+    mutable std::optional<TextChange> m_textChange;
+    mutable std::optional<PageParagraph> m_pageParagraph;
+    std::optional<Preedit> m_preedit;
+    mutable std::optional<PageParagraph> m_preeditParagraph;
+    mutable std::optional<PreeditPreview> m_preeditPreview;
+    mutable bool m_preeditDirty = false;
+    mutable int m_sourceBlockCount = 0;
+    QList<PageSection> m_sections;
+    QList<Table> m_tables;
+    QList<QMarginsF> m_bodyMargins;
+    mutable std::vector<LayoutGroup> m_groups;
+    mutable QList<Page> m_pages;
+    mutable QList<int> m_sectionPageCounts;
+    mutable QList<QPair<QTextTableCell, QTextCharFormat>> m_cellHighlights;
+    mutable QList<CellHighlight> m_highlightedCells;
+    mutable qreal m_widestPage = 0;
+    mutable bool m_pagesDirty = true;
+    mutable bool m_rebuildProjection = true;
+    bool m_showEditingMarks = false;
+    bool m_tableGridlines = false;
+
+    void ensurePages(bool commitParagraph = false) const;
+    void ensurePreedit() const;
+    CursorLocation locateCommittedCursor(int position) const;
+    void shiftSourcePositions(qsizetype index, int paragraph, int shift) const;
+    const PageParagraph *pageParagraphAt(int position) const;
+    bool updatePageParagraph(qsizetype index) const;
+    void commitPageParagraph() const;
+    const LayoutGroup &groupAtPosition(int position) const;
+    Numbering m_numbering;
+    mutable QHash<int, QString> m_listLabels;
+    void rebuildListLabels() const;
+    static bool needsSectionProjection(const QTextBlock &block);
+    QTextBlockFormat displayBlockFormat(const QTextBlock &block) const;
+    void appendProjectedText(QTextCursor &cursor, const QTextBlock &block, const QTextBlockFormat &blockFormat,
+                             PositionMapping &mapping, QSizeF bodySize, qreal cellWidth) const;
+    PositionMapping appendProjectedParagraph(QTextCursor &cursor, const QTextBlock &block,
+                                              const QTextBlockFormat &format, QSizeF bodySize, qreal cellWidth = 0) const;
+    void createSectionLayout(const PageSection &section, LayoutGroup &group) const;
+    struct ProjectionUpdate
+    {
+        int source;
+        int sourceShift;
+        bool samePageGeometry;
+    };
+    struct ParagraphEdit
+    {
+        const PositionMapping *previous;
+        QTextBlock source;
+        int shift;
+    };
+    std::optional<ParagraphEdit> paragraphEdit(const LayoutGroup &group, int priorShift = 0) const;
+    std::optional<ProjectionUpdate> updateProjectedParagraph(LayoutGroup &group) const;
+    bool updateProjectedParagraphBreak(qsizetype groupIndex) const;
+    const QList<PageLine> &linesOnPage(const Page &page, const LayoutGroup &group) const;
+    QList<PlacedPicture> placePictures(const PageSection &section, LayoutGroup &group) const;
+    const LayoutGroup::EditableTable *projectedTable(int position) const;
+    void placeTableGridlines(const LayoutGroup &group, const QTextDocument &document, int pageCount, qreal height) const;
+    void placeTableDiagonals(const LayoutGroup &group, const QTextDocument &document, int pageCount, qreal pageHeight) const;
+    void placeTablePageBorders(const LayoutGroup &group, const QTextDocument &document, int pageCount, qreal height) const;
+    void placeTableHandles(const LayoutGroup &group, const QTextDocument &document, int pageCount, qreal pageHeight) const;
+    Line describeLine(const LayoutGroup &group, const QTextBlock &block, const QTextLine &line,
+                      const QPointF &blockOrigin) const;
+    std::unique_ptr<QTextDocument> createBandLayout(const PageSection &section, const Story &band,
+                                                    qint64 number, int sectionPages, int totalPages) const;
+    QMarginsF bodyMargins(const PageSection &section) const;
+    struct PageBandLayout
+    {
+        std::unique_ptr<QTextDocument> document;
+        const Story *story;
+        qreal y;
+        bool header;
+    };
+    QList<PlacedPicture> bandPictures(const Page &page, const PageBandLayout &band) const;
+    std::optional<PageBandLayout> pageBand(const Page &page, bool header) const;
+    void drawPageBand(QPainter &painter, const Page &page, const PageBandLayout &band, const QPalette &palette) const;
+};

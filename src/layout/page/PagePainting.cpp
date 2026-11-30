@@ -1,0 +1,246 @@
+#include "layout/DocumentLayout.h"
+#include "editor/qt/PictureObject.h"
+#include "layout/drawing/PictureGeometry.h"
+
+#include <QAbstractTextDocumentLayout>
+#include <QPainter>
+#include <QtMath>
+#include <algorithm>
+#include <initializer_list>
+
+namespace {
+
+void highlightPicture(QPainter &painter, const QRectF &rect, qreal angle, const QRectF &clip,
+                      const QColor &color, bool mixed)
+{
+    painter.save();
+    if (!clip.isNull())
+        painter.setClipRect(clip, Qt::IntersectClip);
+    QPen pen(color, 1);
+    pen.setCosmetic(true);
+    painter.setPen(pen);
+    if (mixed) {
+        auto tint = color;
+        tint.setAlpha(48);
+        painter.setBrush(tint);
+    } else {
+        painter.setBrush(Qt::NoBrush);
+    }
+    const auto rotation = PictureGeometry::rotationAround(rect.center(), angle);
+    painter.drawPolygon(rotation.map(QPolygonF(rect)));
+    painter.restore();
+}
+
+}
+
+void DocumentLayout::LayoutGroup::invalidateLinesFrom(int page)
+{
+    for (auto entry = linesByPage.begin(); entry != linesByPage.end();) {
+        if (entry.key() >= page)
+            entry = linesByPage.erase(entry);
+        else
+            ++entry;
+    }
+}
+
+const QList<DocumentLayout::PageLine> &DocumentLayout::linesOnPage(const Page &page, const LayoutGroup &group) const
+{
+    if (const auto cached = group.linesByPage.constFind(page.localPage); cached != group.linesByPage.cend())
+        return cached.value();
+
+    const auto *layout = group.layout->documentLayout();
+    const qreal top = page.localPage * page.paper.height();
+    const qreal bottom = top + page.paper.height();
+    const auto &paragraphs = group.paragraphIndex;
+    auto first = std::lower_bound(paragraphs.cbegin(), paragraphs.cend(), top, [layout](const auto &entry, qreal y) {
+        return layout->blockBoundingRect(entry->projectedBlock).bottom() <= y;
+    });
+    QList<PageLine> lines;
+    if (first != paragraphs.cend()) {
+        // The index finds the first paragraph. Follow the paragraph chain to
+        // gather just the lines that intersect this physical page.
+        for (auto paragraph = *first; paragraph != group.paragraphs.cend(); ++paragraph) {
+            const auto &block = paragraph->projectedBlock;
+            const auto bounds = layout->blockBoundingRect(block);
+            if (bounds.top() >= bottom)
+                break;
+            const auto *text = block.layout();
+            for (int i = 0; i < text->lineCount(); ++i) {
+                const auto line = text->lineAt(i).rect().translated(bounds.topLeft());
+                if (line.top() < bottom && line.bottom() > top)
+                    lines.append({&*paragraph, i, bounds.topLeft()});
+            }
+        }
+    }
+    return group.linesByPage.insert(page.localPage, std::move(lines)).value();
+}
+
+void DocumentLayout::drawPage(QPainter &painter, int index, const QPalette &palette,
+                              const QList<QTextCursor> &selections, const QBrush &selectionBackground) const
+{
+    ensurePages(!selections.isEmpty());
+    ensurePreedit();
+    if (index < 0 || index >= m_pages.size() || !m_pages.at(index).hasBody())
+        return;
+    const auto &page = m_pages.at(index);
+    const auto &group = m_groups.at(page.group);
+    auto &document = group.document(m_body);
+    const QRectF slice(0, page.localPage * page.paper.height(), page.paper.width(), page.paper.height());
+    const auto header = pageBand(page, true);
+    const auto footer = pageBand(page, false);
+    auto pictures = page.pictures;
+    if (header)
+        pictures.append(bandPictures(page, *header));
+    if (footer)
+        pictures.append(bandPictures(page, *footer));
+    if (header || footer) {
+        std::ranges::stable_sort(pictures, [](const PlacedPicture &a, const PlacedPicture &b) {
+            return a.picture->anchor->zOrder < b.picture->anchor->zOrder;
+        });
+    }
+    painter.save();
+    painter.setClipRect(QRectF(QPointF(), page.paper), Qt::IntersectClip);
+    for (const auto &picture : pictures) {
+        if (picture.picture->anchor->behind)
+            AnchorLayout::paint(painter, picture);
+    }
+    painter.save();
+    painter.translate(page.horizontalShift, -slice.y());
+    const QRectF bodySlice(-page.horizontalShift, slice.y() + page.body.top(),
+                           slice.width(), page.body.height());
+    if (page.hasTableContinuation) {
+        const auto top = slice.y() + qCeil(page.body.top());
+        painter.setClipRect(QRectF(bodySlice.left(), top, slice.width(), slice.bottom() - top), Qt::IntersectClip);
+    }
+    const auto *preedit = m_preeditParagraph && m_preeditParagraph->page == index ? &*m_preeditParagraph : nullptr;
+    const auto *paragraph = m_pageParagraph && m_pageParagraph->page == index ? &*m_pageParagraph : nullptr;
+    if (preedit && paragraph && preedit->oldProjectedStart == paragraph->oldProjectedStart)
+        paragraph = nullptr;
+    const std::initializer_list<const PageParagraph *> overlays{paragraph, preedit};
+    if (group.canPaintLines && selections.isEmpty()) {
+        painter.setPen(palette.color(QPalette::Text));
+        for (const auto &line : linesOnPage(page, group)) {
+            const auto &block = line.paragraph->projectedBlock;
+            if (std::ranges::none_of(overlays, [&](const auto *overlay) {
+                return overlay && overlay->mapping.projectedBlock == block;
+            }))
+                block.layout()->lineAt(line.lineInParagraph).draw(&painter, line.origin);
+        }
+    } else {
+        QAbstractTextDocumentLayout::PaintContext context;
+        context.palette = palette;
+        context.clip = slice;
+        for (const auto *overlay : overlays) {
+            if (!overlay || overlay->oldProjectedLength <= 0)
+                continue;
+            QAbstractTextDocumentLayout::Selection original;
+            original.cursor = QTextCursor(&document);
+            original.cursor.setPosition(overlay->oldProjectedStart);
+            original.cursor.setPosition(overlay->oldProjectedStart + overlay->oldProjectedLength, QTextCursor::KeepAnchor);
+            original.format.setForeground(Qt::transparent);
+            context.selections.append(original);
+        }
+        for (const auto &selection : selections) {
+            if (selection.document() != &m_body || !selection.hasSelection())
+                continue;
+            const int start = qMax(selection.selectionStart(), group.start);
+            const int end = qMin(selection.selectionEnd(), group.end - 1);
+            if (start < end) {
+                QAbstractTextDocumentLayout::Selection projected;
+                projected.cursor = QTextCursor(&document);
+                projected.cursor.setPosition(group.project(start));
+                projected.cursor.setPosition(group.project(end), QTextCursor::KeepAnchor);
+                projected.format.setBackground(selectionBackground.style() == Qt::NoBrush ? palette.highlight() : selectionBackground);
+                context.selections.append(projected);
+            }
+        }
+        document.documentLayout()->draw(&painter, context);
+    }
+    if (!page.tableDiagonals.isEmpty() || !page.tableGuides.isEmpty()) {
+        painter.save();
+        painter.setClipRect(page.body.translated(-page.horizontalShift, slice.y()), Qt::IntersectClip);
+        if (!page.tableGuides.isEmpty()) {
+            QPen pen(QColor(142, 154, 169), 0, Qt::DotLine);
+            painter.setPen(pen);
+            painter.drawLines(page.tableGuides);
+        }
+        for (const auto &diagonal : page.tableDiagonals) {
+            painter.setPen(diagonal.pen);
+            painter.drawLine(diagonal.line);
+        }
+        painter.restore();
+    }
+    if (!page.tablePageBorders.isEmpty()) {
+        painter.save();
+        painter.setClipRect(bodySlice, Qt::IntersectClip);
+        painter.setRenderHint(QPainter::Antialiasing);
+        for (const auto &border : page.tablePageBorders) {
+            painter.setPen(border.pen);
+            painter.drawLine(border.line);
+        }
+        painter.restore();
+    }
+    painter.restore();
+    for (const auto *overlay : overlays) {
+        if (overlay) {
+            painter.save();
+            painter.setPen(palette.color(QPalette::Text));
+            overlay->layout->draw(&painter, overlay->origin);
+            painter.restore();
+        }
+    }
+    if (header)
+        drawPageBand(painter, page, *header, palette);
+    if (footer)
+        drawPageBand(painter, page, *footer, palette);
+    for (const auto &picture : pictures) {
+        if (!picture.picture->anchor->behind)
+            AnchorLayout::paint(painter, picture);
+    }
+
+    const bool mixed = selections.size() > 1 || (!selections.isEmpty()
+        && selections.first().selectionEnd() - selections.first().selectionStart() > 1);
+    const auto color = palette.highlight().color();
+    for (const auto &picture : pictures) {
+        if (std::ranges::any_of(selections, [&](const QTextCursor &selection) {
+            return selection.document() == &m_body && selection.selectionStart() <= picture.position
+                && selection.selectionEnd() > picture.position;
+        })) {
+            highlightPicture(painter, picture.rect, picture.picture->rotation, picture.clip, color, mixed);
+        }
+    }
+    if (mixed) {
+        for (const auto &selection : selections) {
+            if (selection.document() != &m_body)
+                continue;
+            const int begin = qMax(selection.selectionStart(), group.start);
+            const int end = qMin(selection.selectionEnd(), group.end - 1);
+            if (begin >= end)
+                continue;
+            for (auto block = m_body.findBlock(begin); block.isValid() && block.position() < end; block = block.next()) {
+                for (auto it = block.begin(); !it.atEnd(); ++it) {
+                    const auto fragment = it.fragment();
+                    const auto picture = PictureObject::fromFormat(fragment.charFormat());
+                    if (!picture || picture->anchor || picture->hidden)
+                        continue;
+                    const int first = qMax(begin, fragment.position());
+                    const int last = qMin(end, fragment.position() + fragment.length());
+                    for (int position = first; position < last; ++position) {
+                        const auto placement = locateInlinePicture(position);
+                        if (placement.page == index && !placement.rect.isEmpty())
+                            highlightPicture(painter, placement.rect, picture->rotation, {}, color, true);
+                    }
+                }
+            }
+        }
+    }
+    if (m_preeditPreview && m_preeditPreview->page == index) {
+        const auto &preview = *m_preeditPreview;
+        painter.setPen(palette.color(QPalette::Mid));
+        painter.setBrush(palette.base());
+        painter.drawRect(preview.rect);
+        painter.setPen(palette.color(QPalette::Text));
+        preview.layout->draw(&painter, preview.rect.topLeft() + QPointF(PreeditPreview::Padding, PreeditPreview::Padding));
+    }
+    painter.restore();
+}

@@ -1,0 +1,1137 @@
+#include "io/docx/DocxParagraph.h"
+#include "io/docx/DocxXml.h"
+#include "editor/qt/DocumentBlock.h"
+#include "model/inline/InlineTypography.h"
+
+#include <QRegularExpression>
+#include <QSet>
+#include <algorithm>
+#include <tuple>
+
+namespace Docx {
+using namespace Qt::StringLiterals;
+
+static constexpr std::pair<QStringView, QRgb> HighlightColors[] = {
+    {u"yellow", 0xffff00}, {u"green", 0x00ff00}, {u"cyan", 0x00ffff},
+    {u"magenta", 0xff00ff}, {u"blue", 0x0000ff}, {u"red", 0xff0000},
+    {u"darkBlue", 0x000080}, {u"darkCyan", 0x008080}, {u"darkGreen", 0x008000},
+    {u"darkMagenta", 0x800080}, {u"darkRed", 0x800000}, {u"darkYellow", 0x808000},
+    {u"darkGray", 0x808080}, {u"lightGray", 0xc0c0c0}, {u"black", 0x000000}, {u"white", 0xffffff},
+};
+
+static QBrush shading(const QDomElement &properties)
+{
+    const auto fill = wordColor(attr(child(properties, u"shd"), u"fill"));
+    return fill.isValid() ? QBrush(fill) : QBrush{};
+}
+
+static void readRunProperties(const QDomElement &properties, QTextCharFormat &format)
+{
+    const auto bold = child(properties, u"b");
+    const auto italic = child(properties, u"i");
+    const auto underline = child(properties, u"u");
+    const auto strike = child(properties, u"strike");
+    if (!bold.isNull())
+        format.setFontWeight(enabled(bold) ? QFont::Bold : QFont::Normal);
+    if (!italic.isNull())
+        format.setFontItalic(enabled(italic));
+    if (!underline.isNull())
+        format.setFontUnderline(attr(underline, u"val") != u"none" && enabled(underline));
+    if (!strike.isNull())
+        format.setFontStrikeOut(enabled(strike));
+
+    const int halfPoints = integer(child(properties, u"sz"), u"val", 0);
+    if (halfPoints > 0)
+        format.setFontPointSize(qBound(1, halfPoints, 400) / 2.0);
+    const auto fonts = child(properties, u"rFonts");
+    const auto eastAsianFont = attr(fonts, u"eastAsia");
+    if (!eastAsianFont.isEmpty())
+        format.setProperty(DocumentBlock::EastAsianFont, eastAsianFont);
+    auto latinFont = attr(fonts, u"ascii");
+    if (latinFont.isEmpty())
+        latinFont = attr(fonts, u"hAnsi");
+    if (!latinFont.isEmpty())
+        format.setProperty(DocumentBlock::LatinFont, latinFont);
+    QStringList families;
+    for (const auto key : {u"ascii", u"hAnsi", u"eastAsia", u"cs"}) {
+        const auto family = attr(fonts, key);
+        if (!family.isEmpty() && !families.contains(family))
+            families.append(family);
+    }
+    if (!families.isEmpty()) {
+        const auto inheritedLatin = format.stringProperty(DocumentBlock::LatinFont);
+        if (!inheritedLatin.isEmpty()) {
+            families.removeAll(inheritedLatin);
+            families.prepend(inheritedLatin);
+        }
+        format.setFontFamilies(families);
+    }
+    const auto ink = attr(child(properties, u"color"), u"val");
+    const auto color = wordColor(ink);
+    if (color.isValid())
+        format.setForeground(color);
+    else if (ink == u"auto")
+        format.setForeground(QBrush{});
+    const auto highlight = child(properties, u"highlight");
+    if (!highlight.isNull()) {
+        QColor color;
+        for (const auto &[name, rgb] : HighlightColors)
+            if (attr(highlight, u"val") == name)
+                color = QColor::fromRgb(rgb);
+        format.setProperty(DocumentBlock::Highlight, color);
+    }
+    if (!child(properties, u"shd").isNull())
+        format.setBackground(shading(properties));
+    const auto smallCaps = child(properties, u"smallCaps");
+    if (!smallCaps.isNull())
+        format.setFontCapitalization(enabled(smallCaps) ? QFont::SmallCaps : QFont::MixedCase);
+    const auto asian = child(properties, u"eastAsianLayout");
+    const auto fit = child(properties, u"fitText");
+    if (!fit.isNull() && integer(fit, u"val", 0) > 0) {
+        format.setProperty(InlineTypography::Kind, int(InlineLayout::FitWidth));
+        format.setProperty(InlineTypography::Option, QString::number(integer(fit, u"val", 0) * Twip));
+    } else if (!asian.isNull()) {
+        const auto brackets = attr(asian, u"combineBrackets");
+        const auto active = [&](QStringView name) {
+            const auto value = attr(asian, name);
+            return value == u"1" || value == u"true" || value == u"on";
+        };
+        const bool vertical = active(u"vert");
+        const bool combine = active(u"combine");
+        const auto kind = vertical ? InlineLayout::Horizontal : combine
+            ? (brackets.isEmpty() ? InlineLayout::Combine : InlineLayout::TwoLines) : InlineLayout::None;
+        format.setProperty(InlineTypography::Kind, int(kind));
+        format.setProperty(InlineTypography::Option, vertical
+            ? (active(u"vertCompress") ? u"1"_s : u"0"_s) : brackets);
+    }
+    const auto vertical = attr(child(properties, u"vertAlign"), u"val");
+    if (vertical == u"superscript")
+        format.setVerticalAlignment(QTextCharFormat::AlignSuperScript);
+    else if (vertical == u"subscript")
+        format.setVerticalAlignment(QTextCharFormat::AlignSubScript);
+    else if (vertical == u"baseline")
+        format.setVerticalAlignment(QTextCharFormat::AlignNormal);
+}
+
+static void readBlockProperties(const QDomElement &properties, QTextBlockFormat &format)
+{
+    for (const auto &[name, key] : {std::pair{u"contextualSpacing", DocumentBlock::ContextualSpacing},
+                                    {u"autoSpaceDE", DocumentBlock::AutoSpaceLetters},
+                                    {u"autoSpaceDN", DocumentBlock::AutoSpaceNumbers}}) {
+        const auto flag = child(properties, name);
+        if (!flag.isNull())
+            format.setProperty(key, enabled(flag));
+    }
+    const auto alignment = attr(child(properties, u"jc"), u"val");
+    if (alignment == u"center")
+        format.setAlignment(Qt::AlignHCenter);
+    else if (alignment == u"right" || alignment == u"end")
+        format.setAlignment(Qt::AlignRight);
+    else if (alignment == u"both" || alignment == u"distribute")
+        format.setAlignment(Qt::AlignJustify);
+    else if (!alignment.isEmpty())
+        format.setAlignment(Qt::AlignLeft);
+
+    const auto spacing = child(properties, u"spacing");
+    if (!attr(spacing, u"before").isEmpty())
+        format.setTopMargin(qBound(0, integer(spacing, u"before", 0), 14400) * Twip);
+    if (!attr(spacing, u"after").isEmpty())
+        format.setBottomMargin(qBound(0, integer(spacing, u"after", 0), 14400) * Twip);
+    const int line = qBound(0, integer(spacing, u"line", 0), 14400);
+    if (line > 0) {
+        const QString rule = attr(spacing, u"lineRule");
+        if (rule == u"exact")
+            format.setLineHeight(line * Twip, QTextBlockFormat::FixedHeight);
+        else if (rule == u"atLeast")
+            format.setLineHeight(line * Twip, QTextBlockFormat::MinimumHeight);
+        else
+            format.setLineHeight(line * 100.0 / 240.0, QTextBlockFormat::ProportionalHeight);
+    }
+    const auto indent = child(properties, u"ind");
+    if (!indent.isNull()) {
+        if (!attr(indent, u"start").isEmpty() || !attr(indent, u"left").isEmpty())
+            format.setLeftMargin(qBound(-7200, integer(indent, u"start", integer(indent, u"left", 0)), 14400) * Twip);
+        if (!attr(indent, u"end").isEmpty() || !attr(indent, u"right").isEmpty())
+            format.setRightMargin(qBound(-7200, integer(indent, u"end", integer(indent, u"right", 0)), 14400) * Twip);
+        if (!attr(indent, u"hangingChars").isEmpty()) {
+            format.setProperty(DocumentBlock::FirstLineChars, -qBound(0, integer(indent, u"hangingChars", 0), 10000));
+            format.setTextIndent(0);
+        } else if (!attr(indent, u"firstLineChars").isEmpty() && attr(indent, u"hanging").isEmpty()) {
+            format.setProperty(DocumentBlock::FirstLineChars, qBound(0, integer(indent, u"firstLineChars", 0), 10000));
+            format.setTextIndent(0);
+        } else if (!attr(indent, u"firstLine").isEmpty() || !attr(indent, u"hanging").isEmpty()) {
+            const int twips = attr(indent, u"hanging").isEmpty()
+                ? integer(indent, u"firstLine", 0) : -qBound(0, integer(indent, u"hanging", 0), 14400);
+            format.clearProperty(DocumentBlock::FirstLineChars);
+            format.setTextIndent(qBound(-14400, twips, 14400) * Twip);
+        }
+    }
+    const auto tabs = child(properties, u"tabs");
+    if (!tabs.isNull()) {
+        auto positions = format.tabPositions();
+        for (auto tab = tabs.firstChildElement(); !tab.isNull(); tab = tab.nextSiblingElement()) {
+            if (!isWord(tab, u"tab"))
+                continue;
+            const qreal offset = integer(tab, u"pos", 0) * Twip;
+            const auto align = attr(tab, u"val");
+            if (align == u"bar")
+                continue;
+            positions.removeIf([offset](const auto &position) { return position.position == offset; });
+            if (align == u"clear")
+                continue;
+            const auto type = align == u"center" ? QTextOption::CenterTab : align == u"right" ? QTextOption::RightTab
+                : align == u"decimal" ? QTextOption::DelimiterTab : QTextOption::LeftTab;
+            positions.append(QTextOption::Tab(offset, type, u'.'));
+        }
+        std::sort(positions.begin(), positions.end(),
+                  [](const auto &left, const auto &right) { return left.position < right.position; });
+        format.setTabPositions(positions);
+    }
+    if (!child(properties, u"shd").isNull())
+        format.setBackground(shading(properties));
+    const auto outline = child(properties, u"outlineLvl");
+    if (!outline.isNull()) {
+        const int level = integer(outline, u"val", 9);
+        format.setHeadingLevel(level >= 0 && level < 9 ? level + 1 : 0);
+    }
+    const auto keepLines = child(properties, u"keepLines");
+    if (!keepLines.isNull())
+        format.setProperty(DocumentBlock::KeepLines, enabled(keepLines));
+    const auto pageBreak = child(properties, u"pageBreakBefore");
+    if (!pageBreak.isNull())
+        format.setPageBreakPolicy(enabled(pageBreak) ? QTextFormat::PageBreak_AlwaysBefore
+                                                    : QTextFormat::PageBreak_Auto);
+}
+
+static void readNumberingReference(const QDomElement &properties, std::optional<NumberingReference> &numbering)
+{
+    const auto entry = child(properties, u"numPr");
+    if (entry.isNull())
+        return;
+    const int id = integer(child(entry, u"numId"), u"val", numbering ? numbering->id : -1);
+    if (id >= 0)
+        numbering = NumberingReference{id, integer(child(entry, u"ilvl"), u"val", numbering ? numbering->level : 0)};
+}
+
+static NumberingLevel readNumberingLevel(const QDomElement &level)
+{
+    NumberingLevel result;
+    result.start = integer(child(level, u"start"), u"val", 1);
+    const auto format = attr(child(level, u"numFmt"), u"val");
+    if (!format.isEmpty())
+        result.format = format;
+    result.label = attr(child(level, u"lvlText"), u"val");
+    result.alignment = attr(child(level, u"lvlJc"), u"val");
+    result.suffix = attr(child(level, u"suff"), u"val");
+    result.legal = enabled(child(level, u"isLgl"));
+    const auto style = attr(child(level, u"pStyle"), u"val");
+    if (style.startsWith(u"Heading", Qt::CaseInsensitive))
+        result.heading = qBound(0, style.mid(7).toInt(), 9);
+    readBlockProperties(child(level, u"pPr"), result.paragraphFormat);
+    readRunProperties(child(level, u"rPr"), result.runFormat);
+    return result;
+}
+
+Numbering readNumbering(const QDomDocument &xml)
+{
+    Numbering result;
+    const auto root = xml.documentElement();
+    if (!isWord(root, u"numbering"))
+        return result;
+    QHash<int, QHash<int, NumberingLevel>> definitions;
+    QHash<int, QString> names;
+    for (auto entry = root.firstChildElement(); !entry.isNull(); entry = entry.nextSiblingElement()) {
+        if (!isWord(entry, u"abstractNum"))
+            continue;
+        const int id = integer(entry, u"abstractNumId", -1);
+        if (id < 0)
+            continue;
+        auto &levels = definitions[id];
+        const auto name = attr(child(entry, u"name"), u"val");
+        if (!name.isEmpty())
+            names.insert(id, name);
+        for (auto level = entry.firstChildElement(); !level.isNull(); level = level.nextSiblingElement()) {
+            if (isWord(level, u"lvl"))
+                levels.insert(integer(level, u"ilvl", 0), readNumberingLevel(level));
+        }
+    }
+    for (auto entry = root.firstChildElement(); !entry.isNull(); entry = entry.nextSiblingElement()) {
+        if (!isWord(entry, u"num"))
+            continue;
+        const int id = integer(entry, u"numId", -1);
+        const int abstractId = integer(child(entry, u"abstractNumId"), u"val", -1);
+        if (id < 0 || !definitions.contains(abstractId))
+            continue;
+        auto levels = definitions.value(abstractId);
+        for (auto change = entry.firstChildElement(); !change.isNull(); change = change.nextSiblingElement()) {
+            if (!isWord(change, u"lvlOverride"))
+                continue;
+            const int index = integer(change, u"ilvl", 0);
+            auto &level = levels[index];
+            const auto replacement = child(change, u"lvl");
+            if (!replacement.isNull())
+                level = readNumberingLevel(replacement);
+            level.start = integer(child(change, u"startOverride"), u"val", level.start);
+        }
+        result.lists.insert(id, std::move(levels));
+        if (names.contains(abstractId))
+            result.names.insert(id, names.value(abstractId));
+    }
+    return result;
+}
+
+Styles::Styles(const QDomDocument &xml)
+{
+    const auto root = xml.documentElement();
+    const auto defaults = child(root, u"docDefaults");
+    const auto paragraphDefaults = child(child(defaults, u"pPrDefault"), u"pPr");
+    readBlockProperties(paragraphDefaults, model.paragraphDefaults);
+    readNumberingReference(paragraphDefaults, model.numberingDefaults);
+    readRunProperties(child(child(defaults, u"rPrDefault"), u"rPr"), model.runDefaults);
+    for (auto item = root.firstChildElement(); !item.isNull(); item = item.nextSiblingElement()) {
+        if (!isWord(item, u"style"))
+            continue;
+        const auto id = attr(item, u"styleId");
+        byId.insert(id, item);
+        const auto type = attr(item, u"type");
+        const auto kind = type == u"paragraph" ? StyleKind::Paragraph
+            : type == u"character" ? StyleKind::Character : type == u"table" ? StyleKind::Table
+            : type == u"numbering" ? StyleKind::Numbering : StyleKind::Other;
+        const auto defaultAttr = attr(item, u"default");
+        const bool isDefault = defaultAttr == u"1" || defaultAttr == u"true";
+        model.definitions.insert(id, {kind, attr(child(item, u"name"), u"val"),
+                                      attr(child(item, u"basedOn"), u"val"), attr(child(item, u"next"), u"val"), isDefault});
+        if (kind == StyleKind::Paragraph && isDefault)
+            model.defaultParagraph = id;
+    }
+}
+
+void Styles::apply(const QString &id, Paragraph *paragraph, QTextCharFormat &text) const
+{
+    QList<QDomElement> chain;
+    QSet<QString> seen;
+    for (QString current = id; byId.contains(current) && !seen.contains(current);) {
+        const auto style = byId.value(current);
+        seen.insert(current);
+        chain.prepend(style);
+        current = model.definitions.value(current).basedOn;
+    }
+    for (const auto &style : chain) {
+        if (paragraph) {
+            const auto properties = child(style, u"pPr");
+            readBlockProperties(properties, paragraph->format);
+            readNumberingReference(properties, paragraph->numbering);
+        }
+        readRunProperties(child(style, u"rPr"), text);
+    }
+}
+
+static bool simpleRun(const QDomElement &run)
+{
+    for (auto item = run.firstChildElement(); !item.isNull(); item = item.nextSiblingElement()) {
+        if (isWord(item, u"rPr") || isWord(item, u"t") || isWord(item, u"tab") || isWord(item, u"cr")
+            || isWord(item, u"lastRenderedPageBreak"))
+            continue;
+        if (isWord(item, u"br") && (attr(item, u"type").isEmpty() || attr(item, u"type") == u"textWrapping")
+            && attr(item, u"clear").isEmpty())
+            continue;
+        return false;
+    }
+    return true;
+}
+
+static bool simpleSmartTag(const QDomElement &tag)
+{
+    auto item = tag.firstChildElement();
+    if (isWord(item, u"smartTagPr"))
+        item = item.nextSiblingElement();
+    if (item.isNull())
+        return false;
+    for (; !item.isNull(); item = item.nextSiblingElement()) {
+        if (!isWord(item, u"r") || !simpleRun(item))
+            return false;
+    }
+    return true;
+}
+
+static PictureRef pictureRun(const QDomElement &run, const Styles &styles)
+{
+    QDomElement drawing;
+    for (auto item = run.firstChildElement(); !item.isNull(); item = item.nextSiblingElement()) {
+        if (isWord(item, u"rPr") || isWord(item, u"lastRenderedPageBreak"))
+            continue;
+        if (!isWord(item, u"drawing") || !drawing.isNull())
+            return {};
+        drawing = item;
+    }
+    return drawing.isNull() ? nullptr : readPicture(drawing, styles.loadImage);
+}
+
+struct EnclosedField
+{
+    QString text;
+    QString symbol;
+    bool enlarged;
+};
+
+static std::optional<EnclosedField> enclosedField(QStringView instruction)
+{
+    static const QRegularExpression expression(
+        QStringLiteral(R"eq(^\s*eq\s+\\o(?:\\ac)?\s*\(\s*(?:(?:\\s\\(?:do|up)\s*\d*)\s*\(([○◯〇□▢口△▲◇◈◊])\)|([○◯〇□▢口△▲◇◈◊]))\s*[,;]\s*(.+)\)\s*$)eq"),
+        QRegularExpression::CaseInsensitiveOption);
+    const auto match = expression.match(instruction.toString());
+    if (!match.hasMatch())
+        return {};
+    const bool enlarged = !match.captured(1).isEmpty();
+    const auto symbol = match.captured(enlarged ? 1 : 2);
+    const auto shape = QStringView(u"□▢口").contains(symbol) ? u"□"_s : QStringView(u"△▲").contains(symbol) ? u"△"_s
+        : QStringView(u"◇◈◊").contains(symbol) ? u"◇"_s : u"○"_s;
+    auto text = match.captured(3).trimmed();
+    static const QRegularExpression escape(QStringLiteral(R"(\\([\\();,]))"));
+    text.replace(escape, QStringLiteral("\\1"));
+    return EnclosedField{text, shape, enlarged};
+}
+
+static bool onlyRunToken(const QDomElement &run, QStringView expected)
+{
+    int tokens = 0;
+    for (auto item = run.firstChildElement(); !item.isNull(); item = item.nextSiblingElement()) {
+        if (!isWord(item, u"rPr") && (!isWord(item, expected) || ++tokens > 1))
+            return false;
+    }
+    return tokens == 1;
+}
+
+static std::optional<EnclosedField> enclosedField(const QDomElement &first, QDomElement &last, QDomElement &style)
+{
+    last = first;
+    if (isWord(first, u"fldSimple")) {
+        for (auto run = first.firstChildElement(); !run.isNull(); run = run.nextSiblingElement()) {
+            if (!isWord(run, u"r") || !simpleRun(run))
+                return {};
+        }
+        style = child(first, u"r");
+        return enclosedField(QStringView(attr(first, u"instr")));
+    }
+    if (!isWord(first, u"r") || !onlyRunToken(first, u"fldChar")
+        || attr(child(first, u"fldChar"), u"fldCharType") != u"begin")
+        return {};
+    QString instruction;
+    bool separator = false;
+    for (auto item = first.nextSiblingElement(); isWord(item, u"r"); item = item.nextSiblingElement()) {
+        const auto field = attr(child(item, u"fldChar"), u"fldCharType");
+        const auto token = child(item, u"instrText");
+        if (field == u"end" && onlyRunToken(item, u"fldChar")) {
+            last = item;
+            return enclosedField(QStringView(instruction));
+        }
+        if (field == u"separate" && !separator && onlyRunToken(item, u"fldChar")) {
+            separator = true;
+        } else if (!separator && !token.isNull() && onlyRunToken(item, u"instrText")) {
+            if (style.isNull() || instruction.endsWith(u','))
+                style = item;
+            instruction += token.text();
+        } else if (!separator || !simpleRun(item)) {
+            break;
+        }
+    }
+    return {};
+}
+
+static QString hyperlinkTarget(const QDomElement &link, const Styles &styles)
+{
+    const auto anchor = attr(link, u"anchor");
+    QString id;
+    const auto attributes = link.attributes();
+    for (int i = 0; i < attributes.count(); ++i) {
+        const auto attribute = attributes.item(i).toAttr();
+        const auto name = attribute.nodeName();
+        const auto ns = resolveNamespace(link, prefixOf(name));
+        if (localName(name) == u"id" && (ns == u"http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+            || ns == u"http://purl.oclc.org/ooxml/officeDocument/relationships")) {
+            id = attribute.value();
+            break;
+        }
+    }
+    if (id.isEmpty())
+        return anchor.isEmpty() ? QString{} : u"#"_s + anchor;
+    return styles.loadLink ? styles.loadLink(id) : QString{};
+}
+
+bool simpleParagraph(const QDomElement &paragraph, const Styles &styles)
+{
+    QSet<QString> bookmarks;
+    bool hasContent = false;
+    bool hasEndBookmark = false;
+    for (auto item = paragraph.firstChildElement(); !item.isNull(); item = item.nextSiblingElement()) {
+        // Proofing markers have no text or display effect. The original XML
+        // retains them when an unchanged paragraph is saved.
+        if (isWord(item, u"pPr") || isWord(item, u"proofErr"))
+            continue;
+        // Only paired bookmarks around the paragraph can be restored without
+        // tracking an editable position for every bookmark boundary.
+        if (isWord(item, u"bookmarkStart")) {
+            const auto id = attr(item, u"id");
+            if (hasContent || hasEndBookmark || id.isEmpty() || bookmarks.contains(id))
+                return false;
+            bookmarks.insert(id);
+            continue;
+        }
+        if (isWord(item, u"bookmarkEnd")) {
+            if (!bookmarks.remove(attr(item, u"id")))
+                return false;
+            hasEndBookmark = true;
+            continue;
+        }
+        if (hasEndBookmark)
+            return false;
+        hasContent = true;
+        if (isWord(item, u"r") && simpleRun(item))
+            continue;
+        if (isWord(item, u"smartTag") && simpleSmartTag(item))
+            continue;
+        if (isWord(item, u"hyperlink") && !hyperlinkTarget(item, styles).isEmpty()) {
+            auto part = item.firstChildElement();
+            if (part.isNull())
+                return false;
+            for (; !part.isNull(); part = part.nextSiblingElement())
+                if (!isWord(part, u"r") || !simpleRun(part))
+                    return false;
+            continue;
+        }
+        QDomElement last, style;
+        if (enclosedField(item, last, style)) {
+            item = last;
+            continue;
+        }
+        const auto picture = isWord(item, u"r") ? pictureRun(item, styles) : nullptr;
+        if (!picture)
+            return false;
+    }
+    return bookmarks.isEmpty();
+}
+
+static QString runText(const QDomElement &run)
+{
+    QString result;
+    for (auto item = run.firstChildElement(); !item.isNull(); item = item.nextSiblingElement()) {
+        if (isWord(item, u"t"))
+            result += item.text();
+        else if (isWord(item, u"tab"))
+            result += u'\t';
+        else if (isWord(item, u"br") || isWord(item, u"cr"))
+            result += QChar::LineSeparator;
+    }
+    return result;
+}
+
+void previewText(const QDomElement &element, QString &text)
+{
+    if (text.size() >= 100)
+        return;
+    if (isWord(element, u"t")) {
+        text += element.text().left(100 - text.size());
+        return;
+    }
+    for (auto item = element.firstChildElement(); !item.isNull() && text.size() < 100; item = item.nextSiblingElement())
+        previewText(item, text);
+}
+
+bool containsPageBreak(const QDomElement &paragraph)
+{
+    for (auto run = paragraph.firstChildElement(); !run.isNull(); run = run.nextSiblingElement()) {
+        for (auto item = run.firstChildElement(); !item.isNull(); item = item.nextSiblingElement()) {
+            if (isWord(item, u"br") && attr(item, u"type") == u"page")
+                return true;
+        }
+    }
+    return false;
+}
+
+void readParagraphStyle(const Styles &styles, const QDomElement &properties, Paragraph &paragraph)
+{
+    paragraph.format.merge(styles.model.paragraphDefaults);
+    paragraph.textFormat.merge(styles.model.runDefaults);
+    paragraph.numbering = styles.model.numberingDefaults;
+    const auto style = attr(child(properties, u"pStyle"), u"val");
+    paragraph.styleId = style.isEmpty() ? styles.model.defaultParagraph : style;
+    styles.apply(paragraph.styleId, &paragraph, paragraph.textFormat);
+    readBlockProperties(properties, paragraph.format);
+    readNumberingReference(properties, paragraph.numbering);
+    readRunProperties(child(properties, u"rPr"), paragraph.textFormat);
+}
+
+static QTextCharFormat readRunStyle(const Styles &styles, const QDomElement &run, QTextCharFormat format)
+{
+    const auto properties = child(run, u"rPr");
+    const auto styleId = attr(child(properties, u"rStyle"), u"val");
+    if (!styleId.isEmpty()) {
+        styles.apply(styleId, nullptr, format);
+        format.setProperty(DocumentBlock::CharacterStyle, styleId);
+    }
+    readRunProperties(properties, format);
+    return format;
+}
+
+static QList<Run> applyPageField(const QString &instruction, QList<Run> result,
+                                 const QTextCharFormat &format)
+{
+    static const QRegularExpression space(u"\\s+"_s);
+    const auto words = instruction.trimmed().split(space);
+    const auto name = words.first().toUpper();
+    const auto field = name == u"PAGE" ? PageField::Page
+        : name == u"NUMPAGES" ? PageField::PageCount
+        : name == u"SECTIONPAGES" ? PageField::SectionPageCount : PageField::None;
+    if (field == PageField::None)
+        return result;
+
+    QString numberFormat;
+    const auto numberSwitch = words.indexOf(u"\\*"_s);
+    if (numberSwitch >= 0 && numberSwitch + 1 < words.size()) {
+        const auto style = words.at(numberSwitch + 1);
+        if (style == u"ROMAN")
+            numberFormat = u"upperRoman"_s;
+        else if (style == u"roman")
+            numberFormat = u"lowerRoman"_s;
+        else if (style == u"ALPHABETIC")
+            numberFormat = u"upperLetter"_s;
+        else if (style == u"alphabetic")
+            numberFormat = u"lowerLetter"_s;
+        else if (style.compare(u"Arabic", Qt::CaseInsensitive) == 0)
+            numberFormat = u"decimal"_s;
+    }
+    QString cached;
+    for (const auto &run : result)
+        cached += run.text;
+    return {{cached, result.isEmpty() ? format : result.first().format, field, numberFormat}};
+}
+
+QList<Run> readDisplayRuns(const QDomElement &paragraph, const Styles &styles,
+                               const QTextCharFormat &baseFormat)
+{
+    struct Field
+    {
+        QString instruction;
+        QList<Run> result;
+        QTextCharFormat format;
+        bool readingResult = false;
+    };
+    QList<Field> fields;
+    QList<Run> output;
+    const auto append = [&](QList<Run> runs) {
+        if (fields.isEmpty())
+            output.append(runs);
+        else if (fields.last().readingResult)
+            fields.last().result.append(runs);
+    };
+    const auto finishField = [&] {
+        auto field = fields.takeLast();
+        append(applyPageField(field.instruction, std::move(field.result), field.format));
+    };
+    constexpr auto CompatibilityNs = u"http://schemas.openxmlformats.org/markup-compatibility/2006";
+    const auto displayDrawing = [&](const QDomElement &token) -> PictureRef {
+        if (isWord(token, u"drawing"))
+            return readPicture(token, styles.loadImage);
+        if (localName(token.tagName()) != u"AlternateContent" || elementNamespace(token) != CompatibilityNs)
+            return {};
+        for (auto choice = token.firstChildElement(); !choice.isNull(); choice = choice.nextSiblingElement()) {
+            if (elementNamespace(choice) == CompatibilityNs
+                && (localName(choice.tagName()) == u"Choice" || localName(choice.tagName()) == u"Fallback")) {
+                if (const auto picture = readPicture(child(choice, u"drawing"), styles.loadImage))
+                    return picture;
+            }
+        }
+        return {};
+    };
+    const auto visit = [&](auto &&self, const QDomElement &container) -> void {
+        for (auto item = container.firstChildElement(); !item.isNull(); item = item.nextSiblingElement()) {
+            if (isWord(item, u"fldSimple")) {
+                append(applyPageField(attr(item, u"instr"), readDisplayRuns(item, styles, baseFormat), baseFormat));
+            } else if (isWord(item, u"r")) {
+                const auto format = readRunStyle(styles, item, baseFormat);
+                for (auto token = item.firstChildElement(); !token.isNull(); token = token.nextSiblingElement()) {
+                    if (isWord(token, u"fldChar")) {
+                        const auto type = attr(token, u"fldCharType");
+                        if (type == u"begin")
+                            fields.append({{}, {}, format, false});
+                        else if (type == u"separate" && !fields.isEmpty())
+                            fields.last().readingResult = true;
+                        else if (type == u"end" && !fields.isEmpty())
+                            finishField();
+                    } else if (isWord(token, u"instrText")) {
+                        if (!fields.isEmpty() && !fields.last().readingResult)
+                            fields.last().instruction += token.text();
+                    } else if (isWord(token, u"t")) {
+                        append({{token.text(), format, PageField::None, {}}});
+                    } else if (isWord(token, u"tab") || isWord(token, u"ptab")) {
+                        append({{QString(u'\t'), format, PageField::None, {}}});
+                    } else if (isWord(token, u"br") || isWord(token, u"cr")) {
+                        append({{QString(QChar::LineSeparator), format, PageField::None, {}}});
+                    } else if (const auto drawing = displayDrawing(token)) {
+                        append({{{}, format, PageField::None, {}, -1, drawing}});
+                    }
+                }
+            } else if (isWord(item, u"hyperlink") || isWord(item, u"smartTag") || isWord(item, u"ins")
+                       || isWord(item, u"sdt") || isWord(item, u"sdtContent") || isWord(item, u"customXml")) {
+                self(self, item);
+            }
+        }
+    };
+    visit(visit, paragraph);
+    while (!fields.isEmpty())
+        finishField();
+    return output;
+}
+
+QList<Run> readEditableRuns(const QDomElement &paragraph, const Styles &styles,
+                            const QTextCharFormat &format, QList<RunSource> &sources)
+{
+    QList<Run> result;
+    for (auto run = paragraph.firstChildElement(); !run.isNull(); run = run.nextSiblingElement()) {
+        if (isWord(run, u"smartTag")) {
+            result.append(readEditableRuns(run, styles, format, sources));
+            continue;
+        }
+        if (isWord(run, u"hyperlink")) {
+            const auto target = hyperlinkTarget(run, styles);
+            auto linked = readEditableRuns(run, styles, format, sources);
+            for (auto &item : linked) {
+                item.format.setAnchor(true);
+                item.format.setAnchorHref(target);
+                if (item.sourceIndex >= 0) {
+                    sources[item.sourceIndex].format = item.format;
+                    sources[item.sourceIndex].hyperlink = run;
+                }
+            }
+            result.append(linked);
+            continue;
+        }
+        QDomElement last, style;
+        if ((!isWord(run, u"r") || !child(run, u"fldChar").isNull())) {
+            if (const auto enclosed = enclosedField(run, last, style)) {
+                auto runFormat = readRunStyle(styles, style, format);
+                runFormat.setProperty(InlineTypography::Kind, int(InlineLayout::Enclosed));
+                runFormat.setProperty(InlineTypography::Option, enclosed->symbol);
+                runFormat.setProperty(InlineTypography::Enlarged, enclosed->enlarged);
+                const int source = isWord(run, u"fldSimple") ? int(sources.size()) : -1;
+                result.append({enclosed->text, runFormat, PageField::None, {}, source});
+                if (source >= 0)
+                    sources.append({run, enclosed->text, runFormat, {}});
+                run = last;
+                continue;
+            }
+            if (!isWord(run, u"r"))
+                continue;
+        }
+        const auto text = runText(run);
+        const auto picture = text.isEmpty() ? pictureRun(run, styles) : nullptr;
+        if (text.isEmpty() && !picture)
+            continue;
+        const auto runFormat = readRunStyle(styles, run, format);
+        result.append({text, runFormat, PageField::None, {}, int(sources.size()), picture});
+        sources.append({run, text, runFormat, picture});
+    }
+    return result;
+}
+
+static QDomElement ensureProperty(QDomDocument &xml, QDomElement &parent, QStringView name, QStringView order)
+{
+    auto property = child(parent, name);
+    if (property.isNull()) {
+        property = createWord(xml, name);
+        const auto position = order.indexOf(u'|' + name.toString() + u'|');
+        auto next = parent.firstChildElement();
+        for (; !next.isNull(); next = next.nextSiblingElement()) {
+            if (order.indexOf(u'|' + localName(next.tagName()).toString() + u'|') > position)
+                break;
+        }
+        if (next.isNull())
+            parent.appendChild(property);
+        else
+            parent.insertBefore(property, next);
+    }
+    return property;
+}
+
+static QDomElement setProperty(QDomDocument &xml, QDomElement &parent, QStringView name, const QString &value,
+                        QStringView order)
+{
+    auto property = ensureProperty(xml, parent, name, order);
+    setAttr(property, u"val", value);
+    return property;
+}
+
+const QString RunOrder = u"|rStyle|rFonts|b|bCs|i|iCs|caps|smallCaps|strike|dstrike|outline|shadow|emboss|imprint|noProof|snapToGrid|vanish|webHidden|color|spacing|w|kern|position|sz|szCs|highlight|u|effect|bdr|shd|fitText|vertAlign|rtl|cs|em|lang|eastAsianLayout|specVanish|oMath|rPrChange|"_s;
+const QString ParagraphOrder = u"|pStyle|keepNext|keepLines|pageBreakBefore|framePr|widowControl|numPr|suppressLineNumbers|pBdr|shd|tabs|suppressAutoHyphens|kinsoku|wordWrap|overflowPunct|topLinePunct|autoSpaceDE|autoSpaceDN|bidi|adjustRightInd|snapToGrid|spacing|ind|contextualSpacing|mirrorIndents|suppressOverlap|jc|textDirection|textAlignment|textboxTightWrap|outlineLvl|divId|cnfStyle|rPr|sectPr|pPrChange|"_s;
+
+static void writeShading(QDomDocument &xml, QDomElement &properties, QBrush brush, QStringView order)
+{
+    auto node = createWord(xml, u"shd");
+    setAttr(node, u"val", u"clear"_s);
+    setAttr(node, u"color", u"auto"_s);
+    setAttr(node, u"fill", brush.style() == Qt::SolidPattern ? brush.color().name().mid(1).toUpper() : u"auto"_s);
+    properties.replaceChild(node, ensureProperty(xml, properties, u"shd", order));
+}
+
+static const RunSource *sourceForRun(const Run &run, const QList<RunSource> &sources)
+{
+    const int index = run.sourceIndex;
+    return index >= 0 && index < sources.size() ? &sources.at(index) : nullptr;
+}
+
+static QDomElement writeRun(QDomDocument &xml, const Run &run, const QList<RunSource> &sources,
+                            PictureWriter &pictures)
+{
+    const auto *source = sourceForRun(run, sources);
+    if (source && source->picture == run.picture && source->text == run.text
+        && (run.picture || source->format == run.format))
+        return xml.importNode(source->element, true).toElement();
+    if (run.picture) {
+        if (source && source->picture && source->picture->shape.has_value() == run.picture->shape.has_value()
+            && (run.picture->shape || source->picture->image.cacheKey() == run.picture->image.cacheKey())) {
+            const auto changed = rewritePicture(xml, source->element, *source->picture, *run.picture);
+            if (!changed.isNull())
+                return changed;
+        }
+        auto result = createWord(xml, u"r");
+        const auto drawing = pictures.drawing(xml, *run.picture);
+        if (drawing.isNull())
+            return {};
+        result.appendChild(drawing);
+        return result;
+    }
+
+    const auto oldRun = source && isWord(source->element, u"fldSimple") ? child(source->element, u"r")
+        : source ? source->element : QDomElement();
+    auto result = oldRun.isNull() ? createWord(xml, u"r") : xml.importNode(oldRun, false).toElement();
+    auto properties = xml.importNode(child(oldRun, u"rPr"), true).toElement();
+    if (properties.isNull())
+        properties = createWord(xml, u"rPr");
+    const auto &format = run.format;
+    const QTextCharFormat original = source ? source->format : QTextCharFormat{};
+    const auto styleId = format.stringProperty(DocumentBlock::CharacterStyle);
+    if (styleId != original.stringProperty(DocumentBlock::CharacterStyle)) {
+        if (styleId.isEmpty())
+            properties.removeChild(child(properties, u"rStyle"));
+        else
+            setProperty(xml, properties, u"rStyle", styleId, RunOrder);
+    }
+    const auto toggle = [&](QStringView name, bool value) {
+        setProperty(xml, properties, name, value ? u"1"_s : u"0"_s, RunOrder);
+    };
+    if (format.fontWeight() != original.fontWeight()) {
+        toggle(u"b", format.fontWeight() >= QFont::Bold);
+        toggle(u"bCs", format.fontWeight() >= QFont::Bold);
+    }
+    if (format.fontItalic() != original.fontItalic()) {
+        toggle(u"i", format.fontItalic());
+        toggle(u"iCs", format.fontItalic());
+    }
+    if (format.fontUnderline() != original.fontUnderline())
+        setProperty(xml, properties, u"u", format.fontUnderline() ? u"single"_s : u"none"_s, RunOrder);
+    if (format.fontStrikeOut() != original.fontStrikeOut())
+        toggle(u"strike", format.fontStrikeOut());
+    if (format.fontPointSize() > 0 && format.fontPointSize() != original.fontPointSize()) {
+        const QString size = QString::number(qRound(format.fontPointSize() * 2));
+        setProperty(xml, properties, u"sz", size, RunOrder);
+        setProperty(xml, properties, u"szCs", size, RunOrder);
+    }
+    const auto families = format.fontFamilies().toStringList();
+    if (!families.isEmpty() && (families != original.fontFamilies().toStringList()
+        || format.property(DocumentBlock::EastAsianFont) != original.property(DocumentBlock::EastAsianFont))) {
+        auto fonts = child(properties, u"rFonts");
+        if (fonts.isNull()) {
+            fonts = createWord(xml, u"rFonts");
+            const auto style = child(properties, u"rStyle");
+            if (style.isNull())
+                properties.insertBefore(fonts, properties.firstChild());
+            else
+                properties.insertAfter(fonts, style);
+        }
+        for (const auto name : {u"asciiTheme", u"hAnsiTheme", u"eastAsiaTheme", u"cstheme", u"csTheme"}) {
+            auto attribute = wordAttribute(fonts, name);
+            if (!attribute.isNull())
+                fonts.removeAttributeNode(attribute);
+        }
+        for (const auto name : {u"ascii", u"hAnsi", u"eastAsia", u"cs"})
+            setAttr(fonts, name, families.first());
+    }
+    if (format.foreground() != original.foreground()) {
+        const auto ink = format.foreground();
+        const auto value = ink.style() == Qt::SolidPattern ? ink.color().name().mid(1).toUpper() : u"auto"_s;
+        auto color = setProperty(xml, properties, u"color", value, RunOrder);
+        for (const auto name : {u"themeColor", u"themeTint", u"themeShade"}) {
+            auto attribute = wordAttribute(color, name);
+            if (!attribute.isNull())
+                color.removeAttributeNode(attribute);
+        }
+    }
+    if (format.background() != original.background())
+        writeShading(xml, properties, format.background(), RunOrder);
+    const auto highlight = format.property(DocumentBlock::Highlight).value<QColor>();
+    if (highlight != original.property(DocumentBlock::Highlight).value<QColor>()) {
+        QString value = u"none"_s;
+        for (const auto &[name, rgb] : HighlightColors)
+            if (highlight == QColor::fromRgb(rgb))
+                value = name.toString();
+        setProperty(xml, properties, u"highlight", value, RunOrder);
+    }
+    if (format.fontCapitalization() != original.fontCapitalization())
+        toggle(u"smallCaps", format.fontCapitalization() == QFont::SmallCaps);
+    if (format.verticalAlignment() != original.verticalAlignment()) {
+        QString value = u"baseline"_s;
+        if (format.verticalAlignment() == QTextCharFormat::AlignSuperScript)
+            value = u"superscript"_s;
+        else if (format.verticalAlignment() == QTextCharFormat::AlignSubScript)
+            value = u"subscript"_s;
+        setProperty(xml, properties, u"vertAlign", value, RunOrder);
+    }
+    const auto kind = InlineLayout(format.intProperty(InlineTypography::Kind));
+    const auto option = format.stringProperty(InlineTypography::Option);
+    if (format.intProperty(InlineTypography::Kind) != original.intProperty(InlineTypography::Kind)
+        || option != original.stringProperty(InlineTypography::Option)) {
+        properties.removeChild(child(properties, u"eastAsianLayout"));
+        properties.removeChild(child(properties, u"fitText"));
+        if (kind == InlineLayout::FitWidth) {
+            setProperty(xml, properties, u"fitText", QString::number(qMax(1, qRound(option.toDouble() / Twip))), RunOrder);
+        } else if (kind == InlineLayout::Combine || kind == InlineLayout::TwoLines || kind == InlineLayout::Horizontal) {
+            auto asian = ensureProperty(xml, properties, u"eastAsianLayout", RunOrder);
+            if (kind == InlineLayout::Horizontal) {
+                setAttr(asian, u"vert", u"1"_s);
+                setAttr(asian, u"vertCompress", option == u"0" ? u"0"_s : u"1"_s);
+            } else {
+                setAttr(asian, u"combine", u"1"_s);
+                if (kind == InlineLayout::TwoLines)
+                    setAttr(asian, u"combineBrackets", option);
+            }
+        }
+    }
+    if (properties.hasAttributes() || properties.hasChildNodes())
+        result.appendChild(properties);
+
+    QString segment;
+    const auto flush = [&] {
+        if (segment.isEmpty())
+            return;
+        auto element = createWord(xml, u"t");
+        element.setAttribute(u"xml:space"_s, u"preserve"_s);
+        element.appendChild(xml.createTextNode(segment));
+        result.appendChild(element);
+        segment.clear();
+    };
+    for (const auto character : run.text) {
+        if (character == u'\t' || character == QChar::LineSeparator) {
+            flush();
+            result.appendChild(createWord(xml, character == u'\t' ? u"tab" : u"br"));
+        } else {
+            segment += character;
+        }
+    }
+    flush();
+    if (kind != InlineLayout::Enclosed)
+        return result;
+    const auto symbol = InlineTypography::Shapes.contains(option) && option.size() == 1 ? option : u"○"_s;
+    auto field = createWord(xml, u"fldSimple");
+    auto text = run.text;
+    static const QRegularExpression special(QStringLiteral(R"(([\\();,]))"));
+    text.replace(special, QStringLiteral("\\\\\\1"));
+    const auto shape = format.boolProperty(InlineTypography::Enlarged) ? u"\\s\\do 1("_s + symbol + u')' : symbol;
+    setAttr(field, u"instr", u" EQ \\o\\ac("_s + shape + u',' + text + u") "_s);
+    field.appendChild(result);
+    return field;
+}
+
+static qsizetype smartTagEnd(const QDomElement &tag, const QList<Run> &runs, qsizetype start,
+                             const QList<RunSource> &sources)
+{
+    // Keep metadata such as the recognized year only while it describes the
+    // complete original text. Formatting may have split the original runs.
+    qsizetype end = start;
+    for (auto item = tag.firstChildElement(); !item.isNull(); item = item.nextSiblingElement()) {
+        if (!isWord(item, u"r"))
+            continue;
+        const auto text = runText(item);
+        QStringView remaining(text);
+        while (!remaining.isEmpty()) {
+            if (end == runs.size())
+                return start;
+            const auto &run = runs.at(end);
+            const auto *original = sourceForRun(run, sources);
+            if (!original || original->element != item || run.picture || run.format.isAnchor()
+                || !remaining.startsWith(run.text))
+                return start;
+            remaining = remaining.sliced(run.text.size());
+            ++end;
+        }
+    }
+    return end;
+}
+
+QDomElement writeParagraph(QDomDocument &xml, const Paragraph &paragraph, const BlockSource *source,
+                           bool keepAttributes, const QList<RunSource> &runs, PictureWriter &pictures)
+{
+    auto result = source && keepAttributes ? xml.importNode(source->element, false).toElement() : createWord(xml, u"p");
+    auto properties = source ? xml.importNode(child(source->element, u"pPr"), true).toElement() : QDomElement();
+    if (properties.isNull())
+        properties = createWord(xml, u"pPr");
+    const auto originalStyle = source ? source->snapshot.styleId : QString();
+    if (paragraph.styleId != originalStyle) {
+        if (paragraph.styleId.isEmpty())
+            properties.removeChild(child(properties, u"pStyle"));
+        else
+            setProperty(xml, properties, u"pStyle", paragraph.styleId, ParagraphOrder);
+    }
+    const auto originalNumbering = source ? source->snapshot.numbering : std::optional<NumberingReference>{};
+    if (paragraph.numbering != originalNumbering) {
+        if (!paragraph.numbering) {
+            properties.removeChild(child(properties, u"numPr"));
+        } else {
+            auto numbering = ensureProperty(xml, properties, u"numPr", ParagraphOrder);
+            const auto order = u"|ilvl|numId|numberingChange|ins|"_s;
+            setProperty(xml, numbering, u"ilvl", QString::number(paragraph.numbering->level), order);
+            setProperty(xml, numbering, u"numId", QString::number(paragraph.numbering->id), order);
+        }
+    }
+    const QTextBlockFormat original = source ? source->snapshot.format : QTextBlockFormat{};
+    const auto alignment = paragraph.format.alignment();
+    if (alignment != original.alignment()) {
+        QString value = u"left"_s;
+        if (alignment.testFlag(Qt::AlignHCenter))
+            value = u"center"_s;
+        else if (alignment.testFlag(Qt::AlignRight))
+            value = u"right"_s;
+        else if (alignment.testFlag(Qt::AlignJustify))
+            value = u"both"_s;
+        setProperty(xml, properties, u"jc", value, ParagraphOrder);
+    }
+    if (paragraph.format.pageBreakPolicy() != original.pageBreakPolicy()) {
+        const bool before = paragraph.format.pageBreakPolicy().testFlag(QTextFormat::PageBreak_AlwaysBefore);
+        setProperty(xml, properties, u"pageBreakBefore", before ? u"1"_s : u"0"_s, ParagraphOrder);
+    }
+    const auto &format = paragraph.format;
+    if (format.background() != original.background())
+        writeShading(xml, properties, format.background(), ParagraphOrder);
+    if (format.boolProperty(DocumentBlock::KeepLines) != original.boolProperty(DocumentBlock::KeepLines))
+        setProperty(xml, properties, u"keepLines", format.boolProperty(DocumentBlock::KeepLines) ? u"1"_s : u"0"_s,
+                    ParagraphOrder);
+    if (format.boolProperty(DocumentBlock::ContextualSpacing) != original.boolProperty(DocumentBlock::ContextualSpacing))
+        setProperty(xml, properties, u"contextualSpacing",
+                    format.boolProperty(DocumentBlock::ContextualSpacing) ? u"1"_s : u"0"_s, ParagraphOrder);
+    if (format.headingLevel() != original.headingLevel())
+        setProperty(xml, properties, u"outlineLvl",
+                    QString::number(format.headingLevel() > 0 ? format.headingLevel() - 1 : 9), ParagraphOrder);
+    const auto twips = [](qreal pixels) { return QString::number(qRound(pixels / Twip)); };
+    const auto clearAttribute = [](QDomElement &element, QStringView name) {
+        const auto attribute = wordAttribute(element, name);
+        if (!attribute.isNull())
+            element.removeAttributeNode(attribute);
+    };
+    for (const auto &[name, key] : {std::pair{u"autoSpaceDE", DocumentBlock::AutoSpaceLetters},
+                                    {u"autoSpaceDN", DocumentBlock::AutoSpaceNumbers}}) {
+        if (format.hasProperty(key) && format.property(key) != original.property(key))
+            setProperty(xml, properties, name, format.boolProperty(key) ? u"1"_s : u"0"_s, ParagraphOrder);
+    }
+    for (const auto &[before, margin, oldMargin] : {std::tuple{true, format.topMargin(), original.topMargin()},
+                                                   {false, format.bottomMargin(), original.bottomMargin()}}) {
+        if (margin == oldMargin)
+            continue;
+        auto spacing = ensureProperty(xml, properties, u"spacing", ParagraphOrder);
+        setAttr(spacing, before ? u"before" : u"after", twips(margin));
+        clearAttribute(spacing, before ? u"beforeLines" : u"afterLines");
+        setAttr(spacing, before ? u"beforeAutospacing" : u"afterAutospacing", u"0"_s);
+    }
+    if (format.lineHeight() != original.lineHeight() || format.lineHeightType() != original.lineHeightType()) {
+        auto spacing = ensureProperty(xml, properties, u"spacing", ParagraphOrder);
+        const int type = format.lineHeightType();
+        const bool explicitHeight = type == QTextBlockFormat::FixedHeight || type == QTextBlockFormat::MinimumHeight;
+        setAttr(spacing, u"lineRule", type == QTextBlockFormat::FixedHeight ? u"exact"_s
+            : type == QTextBlockFormat::MinimumHeight ? u"atLeast"_s : u"auto"_s);
+        setAttr(spacing, u"line", explicitHeight ? twips(format.lineHeight())
+            : QString::number(type == QTextBlockFormat::ProportionalHeight ? qRound(format.lineHeight() * 2.4) : 240));
+    }
+    if (format.leftMargin() != original.leftMargin()) {
+        auto indent = ensureProperty(xml, properties, u"ind", ParagraphOrder);
+        clearAttribute(indent, u"start");
+        clearAttribute(indent, u"startChars");
+        clearAttribute(indent, u"leftChars");
+        setAttr(indent, u"left", twips(format.leftMargin()));
+    }
+    if (format.rightMargin() != original.rightMargin()) {
+        auto indent = ensureProperty(xml, properties, u"ind", ParagraphOrder);
+        clearAttribute(indent, u"end");
+        clearAttribute(indent, u"endChars");
+        clearAttribute(indent, u"rightChars");
+        setAttr(indent, u"right", twips(format.rightMargin()));
+    }
+    const int characters = format.intProperty(DocumentBlock::FirstLineChars);
+    if (characters != original.intProperty(DocumentBlock::FirstLineChars) || format.textIndent() != original.textIndent()) {
+        auto indent = ensureProperty(xml, properties, u"ind", ParagraphOrder);
+        for (const auto name : {u"firstLine", u"hanging", u"firstLineChars", u"hangingChars"})
+            clearAttribute(indent, name);
+        if (characters)
+            setAttr(indent, characters < 0 ? u"hangingChars" : u"firstLineChars", QString::number(qAbs(characters)));
+        else
+            setAttr(indent, format.textIndent() < 0 ? u"hanging" : u"firstLine", twips(qAbs(format.textIndent())));
+    }
+    if (properties.hasAttributes() || properties.hasChildNodes())
+        result.appendChild(properties);
+    if (source && keepAttributes) {
+        for (auto item = source->element.firstChildElement(); !item.isNull(); item = item.nextSiblingElement()) {
+            if (isWord(item, u"bookmarkStart"))
+                result.appendChild(xml.importNode(item, true));
+        }
+    }
+    QString previousLink;
+    QDomElement wrapper;
+    QDomElement originalWrapper;
+    for (qsizetype index = 0; index < paragraph.runs.size(); ++index) {
+        const auto &run = paragraph.runs.at(index);
+        const auto *runSource = sourceForRun(run, runs);
+        const auto tag = runSource ? runSource->element.parentNode().toElement() : QDomElement{};
+        if (isWord(tag, u"smartTag")) {
+            const auto end = smartTagEnd(tag, paragraph.runs, index, runs);
+            if (end > index) {
+                auto annotation = xml.importNode(tag, false).toElement();
+                const auto properties = child(tag, u"smartTagPr");
+                if (!properties.isNull())
+                    annotation.appendChild(xml.importNode(properties, true));
+                for (; index < end; ++index)
+                    annotation.appendChild(writeRun(xml, paragraph.runs.at(index), runs, pictures));
+                result.appendChild(annotation);
+                --index;
+                previousLink.clear();
+                continue;
+            }
+        }
+        const auto element = writeRun(xml, run, runs, pictures);
+        if (element.isNull())
+            return {};
+        const auto target = run.format.isAnchor() && !run.picture ? run.format.anchorHref() : QString{};
+        if (target.isEmpty()) {
+            previousLink.clear();
+            wrapper = {};
+            result.appendChild(element);
+            continue;
+        }
+        const auto originalLink = runSource && runSource->format.anchorHref() == target ? runSource->hyperlink : QDomElement{};
+        if (previousLink != target || originalWrapper != originalLink) {
+            originalWrapper = originalLink;
+            wrapper = originalWrapper.isNull() ? pictures.hyperlink(xml, target)
+                : xml.importNode(originalWrapper, false).toElement();
+            if (wrapper.isNull())
+                return {};
+            result.appendChild(wrapper);
+            previousLink = target;
+        }
+        wrapper.appendChild(element);
+    }
+    if (source && keepAttributes) {
+        for (auto item = source->element.firstChildElement(); !item.isNull(); item = item.nextSiblingElement()) {
+            if (isWord(item, u"bookmarkEnd"))
+                result.appendChild(xml.importNode(item, true));
+        }
+    }
+    return result;
+}
+
+}

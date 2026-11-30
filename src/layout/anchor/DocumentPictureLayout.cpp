@@ -1,0 +1,215 @@
+#include "layout/DocumentLayout.h"
+#include "editor/qt/PictureObject.h"
+#include "layout/anchor/AnchorFlow.h"
+#include "layout/drawing/PictureGeometry.h"
+#include "layout/table/TableLayout.h"
+
+#include <QAbstractTextDocumentLayout>
+#include <QTextLayout>
+#include <QtMath>
+#include <algorithm>
+#include <cmath>
+#include <utility>
+
+QList<PlacedPicture> DocumentLayout::placePictures(const PageSection &section, LayoutGroup &group) const
+{
+    if (!group.layout)
+        return {};
+    auto &document = *group.layout;
+    auto *layout = document.documentLayout();
+    const TableLayout tableLayout(m_geometry);
+    const qreal pageHeight = section.paper.height();
+    const QRectF body(section.margins.left(), section.margins.top(),
+                      section.paper.width() - section.margins.left() - section.margins.right(),
+                      pageHeight - section.margins.top() - section.margins.bottom());
+    struct Candidate
+    {
+        QTextCursor marker;
+        PictureRef picture;
+        int source;
+        std::optional<QTextTableCell> cell;
+    };
+    QList<Candidate> candidates;
+    for (const auto &mapping : group.paragraphs) {
+        if (mapping.table)
+            continue;
+        const auto block = m_body.findBlock(mapping.source);
+        for (auto entry = block.begin(); !entry.atEnd(); ++entry) {
+            const auto fragment = entry.fragment();
+            const auto picture = PictureObject::fromFormat(fragment.charFormat());
+            if (!picture || !picture->anchor || picture->hidden)
+                continue;
+            for (int i = 0; i < fragment.length(); ++i) {
+                QTextCursor cursor(&document);
+                const int position = fragment.position() + i;
+                cursor.setPosition(group.project(position));
+                const auto *table = cursor.currentTable();
+                if (table && picture->anchor->layoutInCell) {
+                    const auto cell = table->cellAt(cursor);
+                    if (cell.isValid()) {
+                        candidates.append({cursor, picture, position, cell});
+                        continue;
+                    }
+                }
+                candidates.append({cursor, picture, position, {}});
+            }
+        }
+    }
+    if (candidates.isEmpty())
+        return {};
+    const auto place = [&](const Candidate &candidate) {
+        const auto block = candidate.marker.block();
+        const auto paragraph = layout->blockBoundingRect(block);
+        const int offset = candidate.marker.position() - block.position();
+        const auto line = block.layout()->lineForTextPosition(offset);
+        const auto lineRect = line.rect().translated(paragraph.topLeft());
+        const auto &anchor = *candidate.picture->anchor;
+        const auto vertical = anchor.vertical.reference;
+        const bool atLine = vertical == AnchorReference::Line || vertical == AnchorReference::Character;
+        int index = qMax(0, qFloor(((atLine ? lineRect.top() : paragraph.top()) + 0.01) / pageHeight));
+        const int referencePage = group.firstPage + index;
+        const bool insideLeft = referencePage % 2 == 0;
+        const qreal shift = section.mirrorMargins && !insideLeft ? section.margins.right() - section.margins.left() : 0;
+        const QRectF paper(-shift, index * pageHeight, section.paper.width(), pageHeight);
+        const auto area = body.translated(0, paper.top());
+        const bool inCell = candidate.cell.has_value();
+        const QRectF column = inCell ? QRectF(paragraph.left(), area.top(),
+            qMax(1.0, tableLayout.cellContentWidth(*candidate.marker.currentTable(), *candidate.cell)), area.height()) : area;
+        auto rect = AnchorLayout::place(*candidate.picture, {paper, area, column, paragraph, lineRect,
+                                                             paragraph.left() + line.cursorToX(offset), insideLeft});
+        if (anchor.simplePosition || vertical == AnchorReference::Page) {
+            const qreal pageOffset = std::floor((rect.top() - paper.top()) / pageHeight);
+            const auto requested = index + pageOffset;
+            const auto last = qreal(qMax(0, document.pageCount() - 1));
+            if (requested > last)
+                rect.translate(0, (last - requested) * pageHeight);
+            index = int(qBound(0.0, requested, last));
+        }
+        return PlacedPicture{candidate.picture, rect, candidate.source, index, inCell ? column : QRectF{}, referencePage};
+    };
+
+    QList<PlacedPicture> placed;
+    placed.reserve(candidates.size());
+    for (const auto &candidate : candidates)
+        placed.append(place(candidate));
+    const bool checkOverlap = std::ranges::any_of(candidates, [](const Candidate &candidate) {
+        return !candidate.picture->anchor->allowOverlap;
+    });
+    const auto avoidOverlap = [&](int index) {
+        if (!checkOverlap)
+            return;
+        auto &current = placed[index];
+        for (int i = 0; i < index; ++i) {
+            const auto &previous = placed.at(i);
+            if ((current.picture->anchor->allowOverlap && previous.picture->anchor->allowOverlap)
+                || current.page != previous.page || candidates.at(i).cell != candidates.at(index).cell)
+                continue;
+            if (PictureGeometry::bounds(current.rect, current.picture->rotation)
+                    .intersects(PictureGeometry::bounds(previous.rect, previous.picture->rotation))) {
+                const auto bottom = PictureGeometry::bounds(previous.rect, previous.picture->rotation).bottom();
+                const auto top = PictureGeometry::bounds(current.rect, current.picture->rotation).top();
+                current.rect.translate(0, bottom - top);
+                i = -1;
+            }
+        }
+    };
+    for (int i = 0; i < placed.size(); ++i)
+        avoidOverlap(i);
+
+    const auto byLayer = [](const PlacedPicture &a, const PlacedPicture &b) {
+        return a.picture->anchor->zOrder < b.picture->anchor->zOrder;
+    };
+    group.hasWrappingPictures = std::ranges::any_of(candidates, [](const Candidate &candidate) {
+        return candidate.picture->anchor->wrap != PictureWrap::None;
+    });
+    if (!group.hasWrappingPictures) {
+        std::ranges::stable_sort(placed, byLayer);
+        return placed;
+    }
+
+    qsizetype nextAnchor = 0;
+    for (auto &mapping : group.paragraphs) {
+        while (nextAnchor < candidates.size() && candidates.at(nextAnchor).source < mapping.source + mapping.length) {
+            const auto &candidate = candidates.at(nextAnchor);
+            const auto &anchor = *candidate.picture->anchor;
+            if (!anchor.simplePosition && anchor.vertical.reference != AnchorReference::Page
+                && anchor.vertical.reference != AnchorReference::Line
+                && anchor.horizontal.reference != AnchorReference::Character) {
+                placed[nextAnchor] = place(candidate);
+                avoidOverlap(int(nextAnchor));
+            }
+            ++nextAnchor;
+        }
+        if (mapping.table)
+            continue;
+        const auto block = mapping.projectedBlock;
+        if (block.length() <= 1)
+            continue;
+        const auto *table = QTextCursor(block).currentTable();
+        std::optional<QTextTableCell> cell;
+        if (table) {
+            const auto hit = table->cellAt(block.position());
+            if (hit.isValid())
+                cell = hit;
+        }
+        const auto original = layout->blockBoundingRect(block);
+        QList<PlacedPicture> obstacles;
+        for (int i = 0; i < candidates.size(); ++i) {
+            const auto &picture = placed.at(i);
+            if (picture.picture->anchor->wrap == PictureWrap::None
+                || candidates.at(i).cell != cell)
+                continue;
+            obstacles.append(picture);
+        }
+        if (std::ranges::none_of(obstacles, [&](const PlacedPicture &picture) {
+            const auto bounds = AnchorLayout::wrapBounds(picture);
+            return bounds.top() < original.bottom() && bounds.bottom() > original.top();
+        }))
+            continue;
+        const auto format = block.blockFormat();
+        const qreal x = table ? original.left() : body.left();
+        const qreal width = cell ? tableLayout.cellContentWidth(*table, *cell) : body.width();
+        const auto paragraph = QRectF(x + format.leftMargin(), original.top(),
+                                      qMax(1.0, width - format.leftMargin() - format.rightMargin()), original.height());
+        const auto insertions = AnchorFlow::reflow(block, paragraph, body, pageHeight, obstacles, m_device);
+        if (insertions.isEmpty())
+            continue;
+
+        QTextCursor cursor(block);
+        cursor.beginEditBlock();
+        auto flowed = format;
+        flowed.setNonBreakableLines(true);
+        flowed.setAlignment(Qt::AlignLeft);
+        cursor.setBlockFormat(flowed);
+        auto before = mapping.insertions;
+        const int projectedStart = mapping.projectedPosition();
+        int added = 0;
+        for (const auto &insertion : insertions) {
+            const int source = mapping.sourceOffset(insertion.offset);
+            const int projected = insertion.offset + added;
+            cursor.setPosition(projectedStart + projected);
+            AnchorFlow::insert(cursor, insertion);
+            const int count = cursor.position() - projectedStart - projected;
+            for (int i = 0; i < count; ++i)
+                before.append({source, projected + i});
+            for (qsizetype i = 0; i < mapping.insertions.size(); ++i) {
+                if (mapping.insertions.at(i).projected >= insertion.offset)
+                    before[i].projected += count;
+            }
+            added += count;
+        }
+        std::ranges::stable_sort(before, {}, &PositionMapping::InsertedCharacter::projected);
+        mapping.insertions = std::move(before);
+        cursor.endEditBlock();
+    }
+    for (int i = 0; i < placed.size(); ++i) {
+        const auto &anchor = *placed.at(i).picture->anchor;
+        if (anchor.wrap == PictureWrap::None && !anchor.simplePosition
+            && anchor.vertical.reference != AnchorReference::Page) {
+            placed[i] = place(candidates.at(i));
+            avoidOverlap(i);
+        }
+    }
+    std::ranges::stable_sort(placed, byLayer);
+    return placed;
+}
