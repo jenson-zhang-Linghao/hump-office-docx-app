@@ -1,8 +1,10 @@
 #pragma once
 
-#include "model/inline/Picture.h"
 
 #include <QTextFormat>
+#include <memory>
+
+struct Drawing;
 
 enum class PageField { None, Page, PageCount, SectionPageCount };
 
@@ -13,7 +15,7 @@ struct Run
     PageField field = PageField::None;
     QString numberFormat;
     int sourceIndex = -1;
-    PictureRef picture = {};
+    std::shared_ptr<const Drawing> picture;
 
     bool operator==(const Run &) const = default;
 };

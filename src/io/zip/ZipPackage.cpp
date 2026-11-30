@@ -1,15 +1,19 @@
 #include "io/zip/ZipPackage.h"
 #include "io/zip/ArchiveApi.h"
 
+#include <QDir>
 #include <QFile>
 #include <QSaveFile>
+#include <QTemporaryDir>
 
 #include <memory>
 #include <sys/stat.h>
+#include <utility>
 
 namespace {
 constexpr qint64 MaxPackageBytes = 256 * 1024 * 1024;
 constexpr qsizetype MaxEntries = 10'000;
+const auto CacheFile = QStringLiteral("parts.bin");
 
 QString archiveError(archive *handle, const QString &message)
 {
@@ -23,9 +27,15 @@ auto writeToDevice(archive *, void *data, const void *buffer, size_t size)
     auto &file = *static_cast<QSaveFile *>(data);
     return file.write(static_cast<const char *>(buffer), static_cast<qint64>(size));
 }
+
+bool isBinaryPart(const QString &name)
+{
+    return !name.endsWith(QStringLiteral(".xml"), Qt::CaseInsensitive)
+        && !name.endsWith(QStringLiteral(".rels"), Qt::CaseInsensitive);
 }
 
-bool readZip(const QString &path, ZipPackage &parts, QString &error)
+bool readPackage(const QString &path, DocxPackage &parts, QString &error, bool cacheBinaryParts,
+                 bool &cacheWriteFailed)
 {
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly)) {
@@ -53,7 +63,9 @@ bool readZip(const QString &path, ZipPackage &parts, QString &error)
         return false;
     }
 
-    ZipPackage result;
+    DocxPackage result;
+    std::shared_ptr<QTemporaryDir> cacheDirectory;
+    QFile cacheFile;
     qint64 extracted = 0;
     qsizetype entries = 0;
     archive_entry *entry = nullptr;
@@ -75,6 +87,20 @@ bool readZip(const QString &path, ZipPackage &parts, QString &error)
             return false;
         }
 
+        const bool binary = isBinaryPart(key);
+        if (binary && cacheBinaryParts && !cacheDirectory) {
+            auto directory = std::make_shared<QTemporaryDir>(
+                QDir::temp().filePath(QStringLiteral("HumpWord-assets-XXXXXX")));
+            if (directory->isValid()) {
+                cacheFile.setFileName(directory->filePath(CacheFile));
+                if (cacheFile.open(QIODevice::WriteOnly))
+                    cacheDirectory = std::move(directory);
+            }
+            if (!cacheDirectory)
+                cacheBinaryParts = false;
+        }
+        const bool onDisk = binary && bool(cacheDirectory);
+        const auto offset = onDisk ? cacheFile.pos() : 0;
         QByteArray data;
         char buffer[32 * 1024];
         for (;;) {
@@ -90,19 +116,109 @@ bool readZip(const QString &path, ZipPackage &parts, QString &error)
                 error = QStringLiteral("DOCX 解压后超过 256 MB。");
                 return false;
             }
-            data.append(buffer, count);
+            if (!onDisk) {
+                data.append(buffer, count);
+            } else if (cacheFile.write(buffer, count) != count) {
+                cacheWriteFailed = true;
+                return false;
+            }
         }
-        result.insert(key, std::move(data));
+        result.insert(key, onDisk ? ZipPart(cacheDirectory, offset, cacheFile.pos() - offset)
+                                  : ZipPart(std::move(data)));
     }
     if (status != ARCHIVE_EOF) {
         error = archiveError(reader.get(), QStringLiteral("DOCX 压缩包不完整。"));
+        return false;
+    }
+    if (cacheFile.isOpen() && !cacheFile.flush()) {
+        cacheWriteFailed = true;
         return false;
     }
     parts = std::move(result);
     return true;
 }
 
+bool writePart(archive *writer, const ZipPart &part)
+{
+    if (!part.directory)
+        return archive_write_data(writer, part.bytes.constData(), part.bytes.size()) == part.bytes.size();
+    QFile input;
+    if (!part.openBackingFile(input))
+        return false;
+    char buffer[32 * 1024];
+    for (qint64 remaining = part.size(); remaining > 0;) {
+        const auto count = input.read(buffer, qMin<qint64>(remaining, sizeof(buffer)));
+        if (count <= 0 || archive_write_data(writer, buffer, count) != count)
+            return false;
+        remaining -= count;
+    }
+    return true;
+}
+
+}
+
+ZipPart::ZipPart(QByteArray bytes) : bytes(std::move(bytes)) {}
+
+ZipPart::ZipPart(std::shared_ptr<const QTemporaryDir> directory, qint64 offset, qint64 length)
+    : directory(std::move(directory)), offset(offset), length(length)
+{
+}
+
+bool ZipPart::openBackingFile(QFile &file) const
+{
+    if (!directory)
+        return false;
+    file.setFileName(directory->filePath(CacheFile));
+    return file.open(QIODevice::ReadOnly) && file.seek(offset);
+}
+
+QByteArray ZipPart::readAll() const
+{
+    if (!directory)
+        return bytes;
+    QFile file;
+    if (!openBackingFile(file))
+        return {};
+    auto data = file.read(length);
+    return data.size() == length ? data : QByteArray{};
+}
+
+qint64 ZipPart::size() const
+{
+    return directory ? length : bytes.size();
+}
+
+bool readZip(const QString &path, DocxPackage &parts, QString &error)
+{
+    bool cacheWriteFailed = false;
+    if (readPackage(path, parts, error, true, cacheWriteFailed))
+        return true;
+    // Disk cache availability should not prevent opening an otherwise valid DOCX.
+    return cacheWriteFailed && readPackage(path, parts, error, false, cacheWriteFailed);
+}
+
+bool readZip(const QString &path, ZipPackage &parts, QString &error)
+{
+    bool cacheWriteFailed = false;
+    DocxPackage package;
+    if (!readPackage(path, package, error, false, cacheWriteFailed))
+        return false;
+    ZipPackage result;
+    for (auto part = package.cbegin(); part != package.cend(); ++part)
+        result.insert(part.key(), part.value().bytes);
+    parts = std::move(result);
+    return true;
+}
+
 bool writeZip(const QString &path, const ZipPackage &parts, QString &error)
+{
+    DocxPackage package;
+    for (auto part = parts.cbegin(); part != parts.cend(); ++part)
+        package.insert(part.key(), part.value());
+    return writeZip(path, package, error);
+}
+
+bool writeZip(const QString &path, const DocxPackage &parts, QString &error)
 {
     QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly)) {
@@ -129,7 +245,7 @@ bool writeZip(const QString &path, const ZipPackage &parts, QString &error)
         archive_entry_set_mode(entry.get(), S_IFREG | 0644);
         archive_entry_set_size(entry.get(), part.value().size());
         if (archive_write_header(writer.get(), entry.get()) != ARCHIVE_OK
-            || archive_write_data(writer.get(), part.value().constData(), part.value().size()) != part.value().size()) {
+            || !writePart(writer.get(), part.value())) {
             error = archiveError(writer.get(), QStringLiteral("写入 DOCX 条目失败。"));
             return false;
         }

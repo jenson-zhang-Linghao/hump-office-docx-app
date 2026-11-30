@@ -1,17 +1,22 @@
 #include "io/docx/DocxFile.h"
 #include "editor/qt/DocumentBlock.h"
 #include "ui/window/MainWindow.h"
+#include "ui/print/DocumentPrinting.h"
 #include "ui/drawing/PicturePositionDialog.h"
 #include "editor/PagedEditor.h"
 #include "editor/qt/PictureObject.h"
 #include "editor/qt/DocumentAdapter.h"
 #include "layout/drawing/PictureGeometry.h"
+#include "layout/drawing/ShapeGeometry.h"
 #include "ui/ribbon/FontFamilyNames.h"
 #include "ui/ribbon/TableGrid.h"
 #include "model/style/GalleryStyles.h"
 #include "model/table/CellBorders.h"
 #include "io/zip/ZipPackage.h"
 
+#include <QBuffer>
+#include <QButtonGroup>
+#include <QCheckBox>
 #include <QClipboard>
 #include <QComboBox>
 #include <QContextMenuEvent>
@@ -22,16 +27,24 @@
 #include <QAbstractItemView>
 #include <QDir>
 #include <QDomDocument>
+#include <QFile>
 #include <QInputMethodEvent>
 #include <QInputDialog>
 #include <QLineF>
 #include <QLabel>
+#include <QLineEdit>
+#include <QListView>
 #include <QListWidget>
 #include <QMenu>
+#include <QMimeData>
 #include <QMenuBar>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPlainTextEdit>
+#include <QPrinter>
+#include <QPrinterInfo>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QScreen>
@@ -41,11 +54,13 @@
 #include <QStackedWidget>
 #include <QStyleOptionComboBox>
 #include <QTabBar>
+#include <QTabWidget>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTextFrame>
 #include <QTextEdit>
 #include <QTextTable>
+#include <QTreeWidget>
 #include <QToolButton>
 #include <QVBoxLayout>
 #include <QWheelEvent>
@@ -68,12 +83,47 @@ static QComboBox *ribbonCombo(QWidget &window, QStringView name)
     return nullptr;
 }
 
+static QPoint bodyPoint(PagedEditor &editor, const DocxFile &file, QPointF relative)
+{
+    QImage device(1, 1, QImage::Format_ARGB32_Premultiplied);
+    device.setDotsPerMeterX(3780);
+    device.setDotsPerMeterY(3780);
+    DocumentLayout layout(editor.document(), device);
+    layout.setSections(file.sections());
+    const auto &page = layout.pages().first();
+    const qreal scale = editor.zoom() * editor.logicalDpiX() / 9600.0;
+    const auto origin = QPointF(qMax(24.0, (editor.viewport()->width() - page.paper.width() * scale) / 2)
+                                   - editor.horizontalScrollBar()->value(),
+                               24 - editor.verticalScrollBar()->value());
+    return (origin + (page.body.topLeft() + relative) * scale).toPoint();
+}
+
+static void drawOnPage(PagedEditor &editor, const DocxFile &file, QPointF from, QPointF to)
+{
+    auto *viewport = editor.viewport();
+    const auto start = bodyPoint(editor, file, from);
+    const auto end = bodyPoint(editor, file, to);
+    QTest::mousePress(viewport, Qt::LeftButton, Qt::NoModifier, start);
+    QMouseEvent move(QEvent::MouseMove, end, viewport->mapToGlobal(end), Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(viewport, &move);
+    QTest::mouseRelease(viewport, Qt::LeftButton, Qt::NoModifier, end);
+}
+
 class WordRegressionTests : public QObject
 {
     Q_OBJECT
 
 private slots:
     void inputAndSave();
+    void insertsCoverAndBlankPages();
+    void savesInsertionLinksCommentsAndPageBands();
+    void reviewsCommentsAndWordCounts();
+    void composesCommentsAlongsideDocument();
+    void insertsAndUpdatesContents();
+    void insertsNotesCitationsAndBibliography();
+    void createsCaptionsAndCrossReferences();
+    void tracksAndResolvesTextRevisions();
+    void tracksTextInTablesAndShapes();
     void insertsTabInBodyWithOtherFocusableWidgets();
     void homeRibbonFormattingAndRoundTrip();
     void homeSortAndTableBorders();
@@ -84,9 +134,14 @@ private slots:
     void readsLocalizedFontFamilyNames();
     void showsChineseFontNamesWithoutRenamingDocumentFonts();
     void scrollsRibbonWithoutBottomBar();
+    void opensPrintPreviewFromRibbon();
+    void printsPageRangesAndExportsMixedPaperSizes();
     void insertsTableFromToolbarAndMenuBar();
     void tableLayoutFollowsSelectionAndSavesProperties();
+    void dragsCellBordersAndReopens();
+    void findsResizeEdgesOnContinuedTables();
     void insertsAndEditsTableCells();
+    void keepsEditableLineAfterInsertedTable();
     void inlinePicturesRoundTrip();
     void insertsAndEditsVectorShapes();
     void paintsPictureWithinTableCell();
@@ -95,7 +150,10 @@ private slots:
     void dragsInlinePictureControls();
     void movesBodyPictureAcrossPages();
     void movesInlinePictureBetweenTableCells();
+    void movesShapeFromBodyAndFrame();
     void resizesPictureThroughRibbon();
+    void formatsAndCompressesPictureThroughRibbon();
+    void arrangesPicturesOnPage();
     void anchoredPictureReflowsAndRoundTrips();
     void placesHeaderAnchorBehindBody();
     void wrapsTightAndThroughContours();
@@ -111,7 +169,8 @@ private slots:
     void extendsSelectionByVisualColumn();
     void keepsCellRectangleAcrossSeparateTables();
     void managesDrawingSelectionPane();
-    void insertsTextBoxWithIndependentEditor();
+    void drawsAndEditsTextBoxInPage();
+    void formatsShapeRunsThroughEditor();
     void editsMixedTextAndTableSelections();
     void selectsTextPicturesAndTablesTogether();
     void preservesTablePageBreakOnReopen();
@@ -123,6 +182,8 @@ private slots:
     void paginatePastedText();
     void scrollsWithWheelAndTrackpad();
     void statusBarFollowsViewport();
+    void navigatesDocumentAndFitsView();
+    void dragsRulerAndTogglesViewGrid();
     void findsAndReplacesEditableText();
     void roundTripPreservesComplexContent();
     void sectionPageGeometry();
@@ -471,6 +532,661 @@ void WordRegressionTests::opensLatestRequestedDocument()
     QCOMPARE(window.windowFilePath(), second);
 }
 
+void WordRegressionTests::insertsCoverAndBlankPages()
+{
+    MainWindow window;
+    window.resize(1080, 760);
+    window.show();
+    auto *editor = window.findChild<PagedEditor *>();
+    auto *tabs = window.findChild<QTabBar *>(u"ribbonTabs"_s);
+    QVERIFY(editor && tabs);
+    DocxFile file;
+    editor->load(file);
+    tabs->setCurrentIndex(1);
+    const auto ribbonButton = [&](QStringView name) {
+        for (auto *button : window.findChildren<QToolButton *>()) {
+            if (button->isVisible() && button->accessibleName() == name)
+                return button;
+        }
+        return static_cast<QToolButton *>(nullptr);
+    };
+    auto *cover = ribbonButton(u"封面");
+    auto *blank = ribbonButton(u"空白页");
+    QVERIFY(cover && cover->isEnabled() && cover->menu());
+    QVERIFY(blank && blank->isEnabled());
+    QTest::keyClicks(editor, "LeftRight");
+    for (int i = 0; i < 5; ++i)
+        QTest::keyClick(editor, Qt::Key_Left);
+    blank->defaultAction()->trigger();
+    QCOMPARE(editor->pageCount(), 3);
+    QCOMPARE(editor->document().toPlainText(), u"Left\n\nRight"_s);
+
+    QTemporaryDir folder;
+    QVERIFY(folder.isValid());
+    QString error;
+    const auto blankPath = folder.filePath(u"blank.docx"_s);
+    QVERIFY2(file.save(blankPath, editor->document(), error), qPrintable(error));
+    DocxFile blankFile;
+    QVERIFY2(blankFile.open(blankPath, error), qPrintable(error));
+    PagedEditor reopenedBlank;
+    reopenedBlank.load(blankFile);
+    QCOMPARE(reopenedBlank.pageCount(), 3);
+    editor->undo();
+    QCOMPARE(editor->pageCount(), 1);
+    QCOMPARE(editor->document().toPlainText(), u"LeftRight"_s);
+
+    QTest::mouseClick(cover, Qt::LeftButton);
+    QTRY_VERIFY(cover->menu()->isVisible());
+    QToolButton *tide = nullptr;
+    for (auto *button : cover->menu()->findChildren<QToolButton *>()) {
+        if (button->accessibleName() == u"潮汐")
+            tide = button;
+    }
+    QVERIFY(tide);
+    QTest::mouseClick(tide, Qt::LeftButton);
+    QVERIFY(!cover->menu()->isVisible());
+    QCOMPARE(editor->coverTemplate(), u"tide"_s);
+    QCOMPARE(editor->selectedText(), u"文档标题"_s);
+    QTest::keyClicks(editor, "The title");
+    editor->insertCover(u"clarity");
+    QCOMPARE(editor->coverTemplate(), u"clarity"_s);
+    QCOMPARE(editor->selectedText(), u"The title"_s);
+    QCOMPARE(editor->pageCount(), 2);
+    const auto path = folder.filePath(u"cover.docx"_s);
+    QVERIFY2(file.save(path, editor->document(), error), qPrintable(error));
+    DocxFile reopened;
+    QVERIFY2(reopened.open(path, error), qPrintable(error));
+    editor->load(reopened);
+    QCOMPARE(editor->coverTemplate(), u"clarity"_s);
+    QVERIFY(editor->document().toPlainText().contains(u"The title"));
+    editor->insertCover({});
+    QCOMPARE(editor->document().toPlainText(), u"LeftRight"_s);
+    QCOMPARE(editor->pageCount(), 1);
+    editor->undo();
+    QCOMPARE(editor->coverTemplate(), u"clarity"_s);
+}
+
+void WordRegressionTests::savesInsertionLinksCommentsAndPageBands()
+{
+    MainWindow window;
+    window.show();
+    auto *editor = window.findChild<PagedEditor *>();
+    auto *tabs = window.findChild<QTabBar *>(u"ribbonTabs"_s);
+    QVERIFY(editor && tabs);
+    DocxFile file;
+    editor->load(file);
+    tabs->setCurrentIndex(1);
+    const auto ribbonButton = [&](QStringView name) {
+        for (auto *button : window.findChildren<QToolButton *>()) {
+            if (button->isVisible() && button->accessibleName() == name)
+                return button;
+        }
+        return static_cast<QToolButton *>(nullptr);
+    };
+    QTest::keyClicks(editor, "First Target Last");
+    QVERIFY(editor->findText(u"Target"_s));
+    auto *link = ribbonButton(u"链接");
+    auto *comment = ribbonButton(u"批注");
+    auto *header = ribbonButton(u"页眉");
+    auto *number = ribbonButton(u"页码");
+    QVERIFY(link && link->menu() && comment && comment->menu() && header && number && number->menu());
+    QTimer::singleShot(0, editor, [editor] {
+        auto *dialog = editor->findChild<QInputDialog *>();
+        QVERIFY(dialog);
+        dialog->setTextValue(u"https://example.com/report"_s);
+        dialog->accept();
+    });
+    link->menu()->actions().first()->trigger();
+    QVERIFY(editor->hasHyperlink());
+    QVERIFY(editor->findText(u"Target"_s));
+    comment->menu()->actions().first()->trigger();
+    auto *draft = window.findChild<QPlainTextEdit *>(u"reviewCommentDraftText"_s);
+    auto *submit = window.findChild<QPushButton *>(u"reviewCommentDraftSubmit"_s);
+    QVERIFY(draft && draft->isVisible() && submit && !submit->isEnabled());
+    QVERIFY(!QApplication::activeModalWidget());
+    QCOMPARE(file.comments().size(), 0);
+    draft->setPlainText(u"这是批注\n第二行"_s);
+    QTest::mouseClick(submit, Qt::LeftButton);
+    QVERIFY(!draft->isVisible());
+    QCOMPARE(file.comments().size(), 1);
+    const auto countMarks = [&] {
+        const auto paragraph = DocumentAdapter::captureParagraph(editor->document().firstBlock());
+        return std::ranges::count_if(paragraph.runs, [](const auto &run) {
+            return run.format.hasProperty(DocumentBlock::CommentIds);
+        });
+    };
+    QCOMPARE(countMarks(), 1);
+    editor->undo();
+    QCOMPARE(countMarks(), 0);
+    editor->redo();
+    QCOMPARE(countMarks(), 1);
+
+    QTimer::singleShot(0, editor, [editor] {
+        auto *dialog = editor->findChild<QDialog *>(u"textRegionEditor"_s);
+        QVERIFY(dialog);
+        auto *input = dialog->findChild<QTextEdit *>();
+        QVERIFY(input);
+        input->insertPlainText(u"原生页眉"_s);
+        auto *buttons = dialog->findChild<QDialogButtonBox *>();
+        QVERIFY(buttons);
+        buttons->button(QDialogButtonBox::Ok)->click();
+    });
+    header->defaultAction()->trigger();
+    QVERIFY(file.sections().first().headers[0]);
+    number->menu()->actions().last()->trigger();
+    QVERIFY(file.sections().first().footers[0]);
+    number->menu()->actions().last()->trigger();
+    QCOMPARE(file.sections().first().footers[0]->blocks.size(), 1);
+
+    QTemporaryDir folder;
+    QVERIFY(folder.isValid());
+    QString error;
+    const auto path = folder.filePath(u"insertion.docx"_s);
+    QVERIFY2(file.save(path, editor->document(), error), qPrintable(error));
+    DocxFile reopened;
+    QVERIFY2(reopened.open(path, error), qPrintable(error));
+    QVERIFY(reopened.sections().first().headers[0] && reopened.sections().first().footers[0]);
+    const auto &headerText = std::get<Paragraph>(reopened.sections().first().headers[0]->blocks.first());
+    QCOMPARE(headerText.runs.first().text, u"原生页眉"_s);
+    const auto &footerText = std::get<Paragraph>(reopened.sections().first().footers[0]->blocks.first());
+    QCOMPARE(footerText.runs.first().field, PageField::Page);
+    QCOMPARE(reopened.comments().first(), u"这是批注\n第二行"_s);
+    editor->load(reopened);
+    QVERIFY(editor->findText(u"Target"_s));
+    QVERIFY(editor->canComment() && editor->hasHyperlink());
+    QCOMPARE(countMarks(), 1);
+}
+void WordRegressionTests::reviewsCommentsAndWordCounts()
+{
+    MainWindow window;
+    window.show();
+    DocxFile file;
+    auto *editor = window.findChild<PagedEditor *>();
+    auto *pane = window.findChild<QWidget *>(u"reviewCommentsPane"_s);
+    auto *notes = window.findChild<QListWidget *>(u"reviewCommentsList"_s);
+    auto *next = window.findChild<QAction *>(u"reviewNextComment"_s);
+    auto *previous = window.findChild<QAction *>(u"reviewPreviousComment"_s);
+    auto *remove = window.findChild<QAction *>(u"reviewDeleteComment"_s);
+    auto *show = window.findChild<QAction *>(u"reviewShowComments"_s);
+    auto *count = window.findChild<QAction *>(u"reviewWordCount"_s);
+    QVERIFY(editor && pane && notes && next && previous && remove && show && count);
+    editor->load(file);
+
+    QInputMethodEvent body;
+    body.setCommitString(u"Hello 中英 can't 😀"_s);
+    QApplication::sendEvent(editor, &body);
+    const auto stats = editor->documentStatistics();
+    QCOMPARE(stats.words, 4);
+    QCOMPARE(stats.characters, 13);
+    QCOMPARE(stats.charactersWithSpaces, 16);
+    QCOMPARE(stats.paragraphs, 1);
+    QTimer::singleShot(0, &window, [&window] {
+        auto *dialog = window.findChild<QDialog *>(u"reviewWordCountDialog"_s);
+        if (!dialog || !dialog->isVisible())
+            return;
+        auto *words = dialog->findChild<QLabel *>(u"reviewStatsWords"_s);
+        auto *characters = dialog->findChild<QLabel *>(u"reviewStatsCharactersWithSpaces"_s);
+        dialog->reject();
+        QVERIFY(words && characters);
+        QCOMPARE(words->text(), u"4"_s);
+        QCOMPARE(characters->text(), u"16"_s);
+    });
+    count->trigger();
+
+    QVERIFY(editor->findText(u"Hello"_s));
+    QVERIFY(editor->addComment(u"第一条"_s));
+    QVERIFY(editor->findText(u"中英"_s));
+    QVERIFY(editor->addComment(u"第二条"_s));
+    QTRY_COMPARE(notes->count(), 2);
+    QVERIFY(pane->isVisible() && show->isChecked());
+    show->trigger();
+    QVERIFY(!pane->isVisible());
+    QTRY_VERIFY(previous->isEnabled() && next->isEnabled());
+    previous->trigger();
+    QVERIFY(pane->isVisible());
+    QCOMPARE(editor->selectedText(), u"Hello"_s);
+    next->trigger();
+    QCOMPARE(editor->selectedText(), u"中英"_s);
+
+    QTemporaryDir folder;
+    QString error;
+    const auto initial = folder.filePath(u"comments.docx"_s);
+    QVERIFY2(file.save(initial, editor->document(), error), qPrintable(error));
+    DocxFile reopened;
+    QVERIFY2(reopened.open(initial, error), qPrintable(error));
+    editor->load(reopened);
+    QVERIFY(editor->findText(u"中英"_s));
+    QTRY_VERIFY(remove->isEnabled());
+    remove->trigger();
+    QVERIFY(editor->reviewComments().size() == 1);
+    editor->undo();
+    QCOMPARE(editor->reviewComments().size(), 2);
+    editor->redo();
+    QCOMPARE(editor->reviewComments().size(), 1);
+    const auto updated = folder.filePath(u"comments-deleted.docx"_s);
+    QVERIFY2(reopened.save(updated, editor->document(), error), qPrintable(error));
+    DocxFile saved;
+    QVERIFY2(saved.open(updated, error), qPrintable(error));
+    editor->load(saved);
+    QCOMPARE(saved.comments().size(), 1);
+    QCOMPARE(saved.comments().first(), u"第一条"_s);
+    QCOMPARE(editor->document().toPlainText(), u"Hello 中英 can't 😀"_s);
+}
+
+void WordRegressionTests::composesCommentsAlongsideDocument()
+{
+    MainWindow window;
+    window.resize(1140, 790);
+    window.show();
+    DocxFile file;
+    auto *editor = window.findChild<PagedEditor *>();
+    auto *pane = window.findChild<QWidget *>(u"reviewCommentsPane"_s);
+    auto *card = window.findChild<QWidget *>(u"reviewCommentDraft"_s);
+    auto *draft = window.findChild<QPlainTextEdit *>(u"reviewCommentDraftText"_s);
+    auto *submit = window.findChild<QPushButton *>(u"reviewCommentDraftSubmit"_s);
+    auto *error = window.findChild<QLabel *>(u"reviewCommentDraftError"_s);
+    auto *newComment = window.findChild<QAction *>(u"reviewNewComment"_s);
+    QVERIFY(editor && pane && card && draft && submit && error && newComment);
+    editor->load(file);
+    QTextCursor text(&editor->document());
+    for (int i = 0; i < 7; ++i) {
+        text.insertText(u"Leading paragraph"_s);
+        text.insertBlock();
+    }
+    text.insertText(u"Anchor and Other"_s);
+    QVERIFY(editor->findText(u"Anchor"_s));
+    newComment->trigger();
+    QTRY_VERIFY(card->isVisible() && draft->hasFocus());
+    QVERIFY(!QApplication::activeModalWidget());
+    QVERIFY(pane->geometry().left() > 0);
+    const int position = editor->Editor::cursor().selectionStart();
+    const auto textY = [&] {
+        return editor->viewport()->mapToGlobal(QPoint(0, qRound(editor->viewYForPosition(position)))).y();
+    };
+    const auto cardY = [&] { return card->mapToGlobal(QPoint(0, 0)).y(); };
+    const auto positions = [&] {
+        return u"Draft card y = %1, anchor y = %2, pane height = %3"_s.arg(cardY()).arg(textY()).arg(pane->height());
+    };
+    QTRY_VERIFY2_WITH_TIMEOUT(qAbs(cardY() - textY()) <= 7, qPrintable(positions()), 2000);
+    editor->verticalScrollBar()->setValue(editor->verticalScrollBar()->value() + 42);
+    QTRY_VERIFY2_WITH_TIMEOUT(qAbs(cardY() - textY()) <= 7, qPrintable(positions()), 2000);
+
+    QInputMethodEvent input;
+    input.setCommitString(u"改为下一版"_s);
+    QApplication::sendEvent(draft, &input);
+    QCOMPARE(draft->toPlainText(), u"改为下一版"_s);
+    QVERIFY(submit->isEnabled());
+    QCOMPARE(file.comments().size(), 0);
+
+    QTextCursor before(&editor->document());
+    before.insertText(u"New "_s);
+    QVERIFY(editor->findText(u"Other"_s));
+    newComment->trigger();
+    QCOMPARE(draft->toPlainText(), u"改为下一版"_s);
+    QTest::keyClick(draft, Qt::Key_Return, Qt::ControlModifier);
+    QTRY_VERIFY(!card->isVisible());
+    QCOMPARE(file.comments().first(), u"改为下一版"_s);
+    QCOMPARE(editor->selectedText(), u"Anchor"_s);
+
+    QVERIFY(editor->findText(u"Other"_s));
+    newComment->trigger();
+    draft->setPlainText(u"取消的批注"_s);
+    QTest::keyClick(draft, Qt::Key_Escape);
+    QVERIFY(!card->isVisible());
+    QCOMPARE(file.comments().size(), 1);
+
+    QVERIFY(editor->findText(u"Other"_s));
+    auto removed = editor->commentRange();
+    newComment->trigger();
+    draft->setPlainText(u"待提交"_s);
+    removed.removeSelectedText();
+    QTest::mouseClick(submit, Qt::LeftButton);
+    QVERIFY(card->isVisible() && error->isVisible());
+    QCOMPARE(draft->toPlainText(), u"待提交"_s);
+    QCOMPARE(file.comments().size(), 1);
+}
+
+void WordRegressionTests::insertsAndUpdatesContents()
+{
+    MainWindow window;
+    window.resize(1100, 790);
+    window.show();
+    DocxFile file;
+    auto *editor = window.findChild<PagedEditor *>();
+    auto *tabs = window.findChild<QTabBar *>(u"ribbonTabs"_s);
+    auto *outline = window.findChild<QComboBox *>(u"referenceOutlineLevel"_s);
+    auto *contents = window.findChild<QAction *>(u"referenceContents"_s);
+    auto *update = window.findChild<QAction *>(u"referenceUpdateContents"_s);
+    QVERIFY(editor && tabs && outline && contents && update);
+    editor->load(file);
+    tabs->setCurrentIndex(2);
+    QVERIFY(outline->isVisible() && outline->isEnabled());
+    QVERIFY(QMetaObject::invokeMethod(outline, "activated", Q_ARG(int, 1)));
+    QCOMPARE(editor->outlineLevel(), 1);
+    QTextCursor text(&editor->document());
+    text.insertText(u"First heading"_s);
+    text.insertBlock(QTextBlockFormat{});
+    text.insertText(u"Body content"_s);
+    QTextBlockFormat levelTwo;
+    levelTwo.setHeadingLevel(2);
+    levelTwo.setPageBreakPolicy(QTextFormat::PageBreak_AlwaysBefore);
+    text.insertBlock(levelTwo);
+    text.insertText(u"Second heading"_s);
+    editor->jumpToText(0);
+    contents->trigger();
+    QVERIFY(editor->hasReferenceGroup(Reference::Group::Contents));
+    QCOMPARE(editor->document().firstBlock().text(), u"目录"_s);
+    const auto first = editor->document().firstBlock().next();
+    const auto second = first.next();
+    QCOMPARE(first.text(), u"First heading\t1"_s);
+    QCOMPARE(second.text(), u"Second heading\t2"_s);
+    const int expected = editor->referenceTargets().first().block.position();
+    const auto body = editor->viewPage(1).body;
+    const QPoint link(qRound(body.left() + 8), qRound(editor->viewYForPosition(first.position()) + 4));
+    QTest::mouseClick(editor->viewport(), Qt::LeftButton, Qt::NoModifier, link);
+    QCOMPARE(editor->Editor::cursor().position(), expected);
+
+    QTextCursor rename(editor->referenceTargets().last().block);
+    rename.movePosition(QTextCursor::EndOfBlock, QTextCursor::KeepAnchor);
+    rename.insertText(u"Renamed heading"_s);
+    QTRY_VERIFY(update->isEnabled());
+    update->trigger();
+    QCOMPARE(editor->document().firstBlock().next().next().text(), u"Renamed heading\t2"_s);
+
+    QTemporaryDir folder;
+    QString error;
+    const auto path = folder.filePath(u"contents.docx"_s);
+    QVERIFY2(file.save(path, editor->document(), error), qPrintable(error));
+    ZipPackage package;
+    QVERIFY2(readZip(path, package, error), qPrintable(error));
+    const auto xml = package.value(u"word/document.xml"_s);
+    QVERIFY(xml.contains(" TOC ") && xml.contains("PAGEREF") && xml.contains("w:bookmarkStart") && xml.contains("w:fldSimple"));
+    DocxFile reopened;
+    QVERIFY2(reopened.open(path, error), qPrintable(error));
+    editor->load(reopened);
+    QVERIFY(editor->hasReferenceGroup(Reference::Group::Contents));
+    QCOMPARE(editor->document().firstBlock().next().next().text(), u"Renamed heading\t2"_s);
+    QCOMPARE(editor->referenceTargets().size(), 2);
+    QVERIFY(editor->insertContents());
+    QCOMPARE(editor->document().firstBlock().next().next().text(), u"Renamed heading\t2"_s);
+}
+
+void WordRegressionTests::insertsNotesCitationsAndBibliography()
+{
+    MainWindow window;
+    window.show();
+    DocxFile file;
+    auto *editor = window.findChild<PagedEditor *>();
+    auto *tabs = window.findChild<QTabBar *>(u"ribbonTabs"_s);
+    auto *footnote = window.findChild<QAction *>(u"referenceFootnote"_s);
+    auto *citation = window.findChild<QAction *>(u"referenceCitation"_s);
+    auto *bibliography = window.findChild<QAction *>(u"referenceBibliography"_s);
+    auto *style = window.findChild<QComboBox *>(u"referenceCitationStyle"_s);
+    auto *next = window.findChild<QAction *>(u"referenceNextFootnote"_s);
+    QVERIFY(editor && tabs && footnote && citation && bibliography && style && next);
+    editor->load(file);
+    tabs->setCurrentIndex(2);
+    QTest::keyClicks(editor, "Introduction");
+    QTRY_VERIFY(footnote->isEnabled());
+    QTimer::singleShot(0, editor, [editor] {
+        auto *dialog = editor->findChild<QInputDialog *>();
+        QVERIFY(dialog);
+        dialog->setTextValue(u"脚注第一行\n第二行"_s);
+        dialog->accept();
+    });
+    footnote->trigger();
+    QVERIFY(editor->insertNote(NoteKind::Endnote, u"尾注内容"_s));
+    QCOMPARE(editor->referenceNotes().size(), 2);
+    QCOMPARE(editor->referenceNotes().first().text, u"脚注第一行\n第二行"_s);
+    QTRY_VERIFY(next->isEnabled());
+    next->trigger();
+    QCOMPARE(editor->selectedText(), u"1"_s);
+    QTest::keyClick(editor, Qt::Key_Delete);
+    QCOMPARE(editor->referenceNotes().size(), 1);
+    editor->undo();
+    QCOMPARE(editor->referenceNotes().size(), 2);
+    editor->jumpToText(editor->document().characterCount() - 1);
+    QTest::keyClicks(editor, " Source ");
+    QTRY_VERIFY(citation->isEnabled());
+    QTimer::singleShot(0, editor, [editor] {
+        auto *dialog = editor->findChild<QDialog *>(u"referenceCitationDialog"_s);
+        QVERIFY(dialog);
+        dialog->findChild<QLineEdit *>(u"referenceCitationTitle"_s)->setText(u"Book title"_s);
+        dialog->findChild<QLineEdit *>(u"referenceCitationAuthor"_s)->setText(u"Jane Wang"_s);
+        dialog->findChild<QLineEdit *>(u"referenceCitationYear"_s)->setText(u"2024"_s);
+        dialog->accept();
+    });
+    citation->trigger();
+    QVERIFY(editor->document().toPlainText().contains(u"(Wang, 2024)"));
+    QVERIFY(editor->findText(u"(Wang, 2024)"_s));
+    editor->clearFormatting();
+    QVERIFY(editor->hasCitedSources());
+    editor->jumpToText(editor->document().characterCount() - 1);
+    QTRY_VERIFY(bibliography->isEnabled());
+    bibliography->trigger();
+    QVERIFY(editor->hasReferenceGroup(Reference::Group::Bibliography));
+    QVERIFY(editor->document().toPlainText().contains(u"Wang, J. (2024). Book title."));
+    QVERIFY(QMetaObject::invokeMethod(style, "activated", Q_ARG(int, 1)));
+    QCOMPARE(editor->citationStyle(), CitationStyle::MLA);
+    QVERIFY(editor->document().toPlainText().contains(u"(Wang)"));
+    QVERIFY(editor->document().toPlainText().contains(u"Wang, Jane. Book title. 2024."));
+    QCOMPARE(editor->document().toPlainText().count(u"参考文献"), 1);
+
+    QTemporaryDir folder;
+    QString error;
+    const auto path = folder.filePath(u"notes-and-sources.docx"_s);
+    QVERIFY2(file.save(path, editor->document(), error), qPrintable(error));
+    ZipPackage package;
+    QVERIFY2(readZip(path, package, error), qPrintable(error));
+    QVERIFY(package.value(u"word/document.xml"_s).contains("w:footnoteReference"));
+    QVERIFY(package.value(u"word/footnotes.xml"_s).contains("w:footnoteRef"));
+    QVERIFY(package.value(u"word/endnotes.xml"_s).contains("w:endnoteRef"));
+    DocxFile opened;
+    QVERIFY2(opened.open(path, error), qPrintable(error));
+    const auto before = editor->document().toPlainText();
+    editor->load(opened);
+    QCOMPARE(editor->document().toPlainText(), before);
+    QCOMPARE(editor->citationStyle(), CitationStyle::MLA);
+    QCOMPARE(editor->citationSources().first().title, u"Book title"_s);
+    QCOMPARE(editor->referenceNotes().size(), 2);
+    QVERIFY(editor->hasReferenceGroup(Reference::Group::Bibliography) && editor->hasCitedSources());
+}
+
+void WordRegressionTests::createsCaptionsAndCrossReferences()
+{
+    DocxFile file;
+    PagedEditor editor;
+    editor.resize(990, 740);
+    editor.load(file);
+    editor.show();
+    QTest::keyClicks(&editor, "Body");
+    QVERIFY(editor.insertCaption(CaptionKind::Figure, u"第一张图"_s));
+    QVERIFY(editor.insertCaption(CaptionKind::Figure, u"第二张图"_s));
+    auto targets = editor.referenceTargets();
+    QCOMPARE(targets.size(), 2);
+    QCOMPARE(targets.first().text, u"图 1 第一张图"_s);
+    QCOMPARE(targets.last().text, u"图 2 第二张图"_s);
+    editor.jumpToText(4);
+    QTest::keyClick(&editor, Qt::Key_Return);
+    editor.insertTable(1, 1);
+    QTest::keyClicks(&editor, "value");
+    QVERIFY(editor.isInTable());
+    QCOMPARE(editor.captionContext(), CaptionKind::Table);
+    QVERIFY(editor.insertCaption(CaptionKind::Table, u"数据表"_s));
+    targets = editor.referenceTargets();
+    const auto table = std::ranges::find(targets, u"表 1 数据表"_s, &PagedEditor::ReferenceTarget::text);
+    QVERIFY(table != targets.cend());
+    const auto target = table->block;
+    editor.jumpToText(4);
+    QVERIFY(editor.insertCrossReference(target, false));
+    QVERIFY(editor.document().firstBlock().text().contains(u"表 1 数据表"));
+    QVERIFY(editor.insertCrossReference(target, true));
+    QVERIFY(editor.insertFigureList());
+    QVERIFY(editor.hasReferenceGroup(Reference::Group::Figures));
+    QVERIFY(editor.document().toPlainText().contains(u"图表目录"));
+
+    QTemporaryDir folder;
+    QString error;
+    const auto path = folder.filePath(u"figures-and-crossrefs.docx"_s);
+    QVERIFY2(file.save(path, editor.document(), error), qPrintable(error));
+    DocxFile opened;
+    QVERIFY2(opened.open(path, error), qPrintable(error));
+    editor.load(opened);
+    QVERIFY(editor.hasCaptions() && editor.hasReferenceGroup(Reference::Group::Figures));
+    QCOMPARE(editor.referenceTargets().size(), 3);
+    const auto body = DocumentAdapter::captureParagraph(editor.document().firstBlock());
+    QVERIFY(std::ranges::any_of(body.runs, [](const Run &run) {
+        return Reference::fieldName(run.format.stringProperty(Reference::Instruction)) == u"PAGEREF";
+    }));
+}
+
+void WordRegressionTests::tracksAndResolvesTextRevisions()
+{
+    MainWindow window;
+    window.show();
+    DocxFile file;
+    auto *editor = window.findChild<PagedEditor *>();
+    auto *track = window.findChild<QAction *>(u"reviewTrackRevisions"_s);
+    auto *next = window.findChild<QAction *>(u"reviewNextRevision"_s);
+    auto *accept = window.findChild<QAction *>(u"reviewAcceptRevision"_s);
+    auto *reject = window.findChild<QAction *>(u"reviewRejectRevision"_s);
+    QVERIFY(editor && track && next && accept && reject);
+    editor->load(file);
+    QTest::keyClicks(editor, "Alpha old text");
+    track->trigger();
+    QVERIFY(track->isChecked() && file.hasReviewChanges());
+    QVERIFY(editor->findText(u"old"_s));
+    QInputMethodEvent replace;
+    replace.setCommitString(u"新版"_s);
+    QApplication::sendEvent(editor, &replace);
+    QCOMPARE(editor->document().toPlainText(), u"Alpha 新版old text"_s);
+    const auto preview = editor->viewport()->grab().toImage();
+    const auto hasColor = [&preview](QColor expected) {
+        for (int y = 0; y < preview.height(); ++y) {
+            for (int x = 0; x < preview.width(); ++x) {
+                const auto pixel = preview.pixelColor(x, y);
+                if (qAbs(pixel.red() - expected.red()) < 7 && qAbs(pixel.green() - expected.green()) < 7
+                    && qAbs(pixel.blue() - expected.blue()) < 7)
+                    return true;
+            }
+        }
+        return false;
+    };
+    QVERIFY(hasColor(QColor(166, 45, 53)));
+    QVERIFY(hasColor(QColor(33, 108, 151)));
+    QCOMPARE(editor->documentStatistics().words, 4);
+    QVERIFY(!editor->findText(u"old"_s));
+    QVERIFY(editor->findText(u"新版"_s));
+    editor->selectAll();
+    editor->copy();
+    QCOMPARE(QApplication::clipboard()->text(), u"Alpha 新版 text"_s);
+
+    const auto paragraph = DocumentAdapter::captureParagraph(editor->document().firstBlock());
+    const auto changeFor = [&paragraph](const QString &text) {
+        const auto it = std::ranges::find(paragraph.runs, text, &Run::text);
+        return it == paragraph.runs.cend() ? RevisionMark{} : RevisionMark::from(it->format);
+    };
+    QVERIFY(changeFor(u"old"_s).isDeletion());
+    QVERIFY(changeFor(u"新版"_s).isValid() && !changeFor(u"新版"_s).isDeletion());
+    QVERIFY(changeFor(u"old"_s).id != changeFor(u"新版"_s).id);
+
+    QTemporaryDir folder;
+    QString error;
+    const auto path = folder.filePath(u"tracked.docx"_s);
+    QVERIFY2(file.save(path, editor->document(), error), qPrintable(error));
+    ZipPackage parts;
+    QVERIFY2(readZip(path, parts, error), qPrintable(error));
+    const auto xml = parts.value(u"word/document.xml"_s);
+    QVERIFY(xml.contains("<w:ins") && xml.contains("<w:del") && xml.contains("old</w:delText>"));
+    QVERIFY(parts.value(u"word/settings.xml"_s).contains("<w:trackRevisions"));
+
+    DocxFile reopened;
+    QVERIFY2(reopened.open(path, error), qPrintable(error));
+    editor->load(reopened);
+    QVERIFY(editor->trackingRevisions() && editor->hasTextRevisions());
+    QVERIFY(!DocumentBlock::isProtected(editor->document().firstBlock()));
+    QTRY_VERIFY(next->isEnabled());
+    next->trigger();
+    QCOMPARE(editor->selectedText(), u"新版"_s);
+    QVERIFY(reject->isEnabled());
+    reject->trigger();
+    QCOMPARE(editor->document().toPlainText(), u"Alpha old text"_s);
+    editor->undo();
+    QCOMPARE(editor->document().toPlainText(), u"Alpha 新版old text"_s);
+    editor->setTrackingRevisions(false);
+    editor->jumpToText(8);
+    next->trigger();
+    QCOMPARE(editor->selectedText(), u"old"_s);
+    QVERIFY(accept->isEnabled());
+    accept->trigger();
+    QCOMPARE(editor->document().toPlainText(), u"Alpha 新版 text"_s);
+    QVERIFY(editor->findText(u"新版"_s));
+    QTRY_VERIFY(accept->isEnabled());
+    accept->trigger();
+    QVERIFY(!editor->hasTextRevisions());
+
+    const auto finalPath = folder.filePath(u"resolved.docx"_s);
+    QVERIFY2(reopened.save(finalPath, editor->document(), error), qPrintable(error));
+    DocxFile resolved;
+    QVERIFY2(resolved.open(finalPath, error), qPrintable(error));
+    editor->load(resolved);
+    QVERIFY(!editor->trackingRevisions() && !editor->hasTextRevisions());
+    QCOMPARE(editor->document().toPlainText(), u"Alpha 新版 text"_s);
+}
+
+void WordRegressionTests::tracksTextInTablesAndShapes()
+{
+    DocxFile file;
+    PagedEditor editor;
+    editor.resize(900, 735);
+    editor.load(file);
+    editor.show();
+    editor.setZoom(75);
+    editor.insertShape(ShapePreset::Rectangle, u"标注"_s);
+    drawOnPage(editor, file, {30, 48}, {220, 151});
+    QTest::keyClicks(&editor, "Box");
+    QVERIFY(editor.isEditingTextBox());
+    editor.setTrackingRevisions(true);
+    QTest::keyClicks(&editor, " note");
+    QVERIFY(editor.hasTextRevisions());
+    QCOMPARE(editor.documentStatistics().words, 2);
+    QTest::keyClick(&editor, Qt::Key_Escape);
+    editor.jumpToText(1);
+    QTest::keyClick(&editor, Qt::Key_Return);
+    editor.insertTable(1, 1);
+    QTest::keyClicks(&editor, "cells");
+    QTest::keyClick(&editor, Qt::Key_Backspace);
+    QVERIFY(editor.isInTable());
+    QVERIFY(editor.findText(u"cell"_s));
+    editor.copy();
+    editor.jumpToText(editor.Editor::cursor().selectionEnd());
+    editor.paste();
+    QCOMPARE(editor.Editor::cursor().block().text(), u"cellcell"_s);
+    QCOMPARE(editor.documentStatistics().words, 3);
+
+    QTemporaryDir folder;
+    QString error;
+    const auto path = folder.filePath(u"tracked-stories.docx"_s);
+    QVERIFY2(file.save(path, editor.document(), error), qPrintable(error));
+    DocxFile loaded;
+    QVERIFY2(loaded.open(path, error), qPrintable(error));
+    editor.load(loaded);
+    editor.navigateRevision(1);
+    QVERIFY(editor.isEditingTextBox());
+    QVERIFY(editor.canResolveRevision());
+    editor.resolveRevision(false);
+    QCOMPARE(editor.selectedShape()->text->plainText(), u"Box"_s);
+    editor.navigateRevision(1);
+    QVERIFY(editor.isInTable());
+    QCOMPARE(editor.selectedText(), u"cell"_s);
+    editor.resolveRevision(true);
+    editor.navigateRevision(1);
+    QCOMPARE(editor.selectedText(), u"cell"_s);
+    editor.resolveRevision(false);
+    QVERIFY(!editor.hasTextRevisions());
+    QCOMPARE(editor.document().toPlainText().count(u"cell"), 1);
+}
+
 void WordRegressionTests::insertsAndEditsVectorShapes()
 {
     MainWindow window;
@@ -479,6 +1195,8 @@ void WordRegressionTests::insertsAndEditsVectorShapes()
     auto *editor = window.findChild<PagedEditor *>();
     auto *tabs = window.findChild<QTabBar *>(u"ribbonTabs"_s);
     QVERIFY(editor && tabs);
+    DocxFile file;
+    editor->load(file);
     tabs->setCurrentIndex(1);
     QToolButton *shapes = nullptr;
     for (auto *button : window.findChildren<QToolButton *>()) {
@@ -489,17 +1207,44 @@ void WordRegressionTests::insertsAndEditsVectorShapes()
     const auto entries = shapes->menu()->actions();
     const auto ellipse = std::ranges::find_if(entries, [](auto *action) { return action->text() == u"椭圆"; });
     QVERIFY(ellipse != entries.end());
+    const int revision = editor->document().revision();
     QTest::mouseClick(shapes, Qt::LeftButton);
     QTRY_VERIFY(shapes->menu()->isVisible());
     shapes->menu()->setActiveAction(*ellipse);
     QTest::keyClick(shapes->menu(), Qt::Key_Return);
     QTRY_VERIFY(!shapes->menu()->isVisible());
+    QCOMPARE(editor->viewport()->cursor().shape(), Qt::CrossCursor);
+    QCOMPARE(editor->document().revision(), revision);
+    QVERIFY(editor->drawingEntries().isEmpty());
+    QTest::keyClick(editor, Qt::Key_Return);
+    QTest::mouseClick(editor->viewport(), Qt::LeftButton, Qt::NoModifier, bodyPoint(*editor, file, {100, 80}));
+    QCOMPARE(editor->document().revision(), revision);
+    QVERIFY(editor->drawingEntries().isEmpty());
+
+    auto *viewport = editor->viewport();
+    const auto from = bodyPoint(*editor, file, {18, 35});
+    const auto to = bodyPoint(*editor, file, {161, 115});
+    QTest::mousePress(viewport, Qt::LeftButton, Qt::NoModifier, from);
+    QMouseEvent motion(QEvent::MouseMove, to, viewport->mapToGlobal(to), Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(viewport, &motion);
+    QCOMPARE(editor->document().revision(), revision);
+    QVERIFY(editor->drawingEntries().isEmpty());
+    QTest::mouseRelease(viewport, Qt::LeftButton, Qt::NoModifier, to);
+
+    QVERIFY(editor->selectedPicture() && editor->selectedPicture()->anchor);
+    QVERIFY(qAbs(editor->selectedPicture()->size.width() - 143) < 2);
+    QVERIFY(qAbs(editor->selectedPicture()->size.height() - 80) < 2);
     QVERIFY(editor->selectedShape());
     QCOMPARE(editor->selectedShape()->preset, ShapePreset::Ellipse);
     QCOMPARE(tabs->tabText(tabs->currentIndex()), u"形状工具"_s);
 
     const QColor fill(u"#e03669"_s);
     editor->setShapeColor(false, fill);
+    QTest::keyClicks(editor, "Shape");
+    QVERIFY(editor->isEditingTextBox());
+    QCOMPARE(editor->selectedShape()->text->plainText(), u"Shape"_s);
+    QVERIFY(!editor->selectedShape()->textBox);
+    QTest::keyClick(editor, Qt::Key_Escape);
     const auto rendered = editor->viewport()->grab().toImage();
     int fillPixels = 0;
     for (int y = 0; y < rendered.height(); ++y) {
@@ -509,14 +1254,32 @@ void WordRegressionTests::insertsAndEditsVectorShapes()
     QVERIFY(fillPixels > 300);
 
     editor->insertShape(ShapePreset::Line, u"直线"_s);
+    const int beforeLine = editor->document().revision();
+    QTest::mousePress(viewport, Qt::LeftButton, Qt::NoModifier, from);
+    QTest::keyClick(editor, Qt::Key_Escape);
+    QTest::mouseRelease(viewport, Qt::LeftButton, Qt::NoModifier, to);
+    QCOMPARE(editor->document().revision(), beforeLine);
+    QCOMPARE(editor->drawingEntries().size(), 1);
+
+    editor->insertShape(ShapePreset::Line, u"直线"_s);
+    const QPointF lineStart(220, 190);
+    const QPointF lineEnd(355, 90);
+    drawOnPage(*editor, file, lineStart, lineEnd);
     QCOMPARE(editor->selectedShape()->preset, ShapePreset::Line);
+    const auto line = editor->selectedPicture();
+    QVERIFY(line && line->anchor);
+    const auto margins = file.sections().first().layoutMargins();
+    const QPointF anchor(line->anchor->horizontal.offset - margins.left(), line->anchor->vertical.offset - margins.top());
+    const QRectF frame(anchor, line->size);
+    const auto transform = PictureGeometry::rotationAround(frame.center(), line->rotation);
+    QVERIFY(QLineF(transform.map(frame.topLeft()), lineStart).length() < 2);
+    QVERIFY(QLineF(transform.map(frame.bottomRight()), lineEnd).length() < 2);
     QCOMPARE(editor->document().toRawText().count(QChar::ObjectReplacementCharacter), 2);
     editor->undo();
     QCOMPARE(editor->document().toRawText().count(QChar::ObjectReplacementCharacter), 1);
 
     QTemporaryDir directory;
     QVERIFY(directory.isValid());
-    DocxFile file;
     QString error;
     const auto first = directory.filePath(u"shape.docx"_s);
     QVERIFY2(file.save(first, editor->document(), error), qPrintable(error));
@@ -597,19 +1360,34 @@ void WordRegressionTests::inlinePicturesRoundTrip()
 
     ZipPackage parts;
     QVERIFY2(readZip(path, parts, error), qPrintable(error));
-    const auto originalImage = parts.value(u"word/media/humpk-picture-1.png"_s);
+    const auto mediaPart = u"word/media/humpk-picture-1.png"_s;
+    const auto originalImage = parts.value(mediaPart);
     QVERIFY(!originalImage.isEmpty());
     QVERIFY(parts.value(u"word/_rels/document.xml.rels"_s).contains("media/humpk-picture-1.png"));
     QVERIFY(parts.value(u"[Content_Types].xml"_s).contains("image/png"));
 
+    QString cachePath;
+    {
+        DocxPackage cached;
+        QVERIFY2(readZip(path, cached, error), qPrintable(error));
+        const auto asset = cached.value(mediaPart);
+        QVERIFY(asset.directory);
+        QVERIFY(asset.bytes.isEmpty());
+        QCOMPARE(asset.readAll(), originalImage);
+        cachePath = asset.directory->path();
+        QVERIFY(QDir(cachePath).exists());
+    }
+    QVERIFY(!QDir(cachePath).exists());
+
     DocxFile reopened;
     QVERIFY2(reopened.open(path, error), qPrintable(error));
+    QVERIFY(QFile::rename(path, directory.filePath(u"moved.docx"_s)));
     const auto &paragraph = std::get<Paragraph>(reopened.model().body.blocks.first());
     QCOMPARE(paragraph.runs.size(), 3);
     const auto picture = paragraph.runs.at(1).picture;
     QVERIFY(picture);
     QCOMPARE(picture->name, u"示例.png"_s);
-    QCOMPARE(picture->image.pixelColor(0, 0), image.pixelColor(0, 0));
+    QCOMPARE(picture->image.pixels().pixelColor(0, 0), image.pixelColor(0, 0));
     QCOMPARE(picture->image.size(), image.size());
     const auto &section = reopened.sections().first();
     QVERIFY(picture->size.width() <= section.paper.width() - section.margins.left() - section.margins.right() + 0.001);
@@ -621,7 +1399,7 @@ void WordRegressionTests::inlinePicturesRoundTrip()
     QVERIFY2(reopened.save(editedPath, editor->document(), error), qPrintable(error));
     ZipPackage editedParts;
     QVERIFY2(readZip(editedPath, editedParts, error), qPrintable(error));
-    QCOMPARE(editedParts.value(u"word/media/humpk-picture-1.png"_s), originalImage);
+    QCOMPARE(editedParts.value(mediaPart), originalImage);
     QCOMPARE(editedParts.value(u"word/_rels/document.xml.rels"_s), parts.value(u"word/_rels/document.xml.rels"_s));
     for (int i = 0; i < 6; ++i)
         QTest::keyClick(editor, Qt::Key_Right);
@@ -910,6 +1688,77 @@ void WordRegressionTests::movesBodyPictureAcrossPages()
     QVERIFY(QLineF(actual.rect.center(), targetCenter).length() < 4);
 }
 
+void WordRegressionTests::movesShapeFromBodyAndFrame()
+{
+    DocxFile file;
+    PagedEditor editor;
+    editor.load(file);
+    editor.resize(1040, 780);
+    editor.show();
+    editor.insertShape(ShapePreset::Triangle, u"带文字的三角形"_s);
+    drawOnPage(editor, file, {20, 40}, {164, 120});
+    QTest::keyClicks(&editor, "Test");
+    QVERIFY(editor.isEditingTextBox());
+    QTest::keyClick(&editor, Qt::Key_Escape);
+    QTest::keyClick(&editor, Qt::Key_Right);
+    QVERIFY(!editor.selectedPicture());
+
+    QImage device(1, 1, QImage::Format_ARGB32_Premultiplied);
+    device.setDotsPerMeterX(3780);
+    device.setDotsPerMeterY(3780);
+    DocumentLayout layout(editor.document(), device);
+    layout.setSections(file.sections());
+    auto *viewport = editor.viewport();
+    const qreal scale = editor.logicalDpiX() / 96.0;
+    const auto origin = [&] {
+        const auto paper = layout.pages().first().paper.width() * scale;
+        return QPointF(qMax(24.0, (viewport->width() - paper) / 2) - editor.horizontalScrollBar()->value(),
+                       24 - editor.verticalScrollBar()->value());
+    };
+    const auto screen = [&](QPointF local) { return (origin() + local * scale).toPoint(); };
+    const auto drag = [&](QPointF from, QPointF delta) {
+        const auto start = screen(from);
+        const auto end = screen(from + delta);
+        QVERIFY(viewport->rect().contains(start) && viewport->rect().contains(end));
+        QMouseEvent hover(QEvent::MouseMove, start, viewport->mapToGlobal(start), Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(viewport, &hover);
+        QCOMPARE(viewport->cursor().shape(), Qt::SizeAllCursor);
+        QTest::mousePress(viewport, Qt::LeftButton, Qt::NoModifier, start);
+        QMouseEvent motion(QEvent::MouseMove, end, viewport->mapToGlobal(end), Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(viewport, &motion);
+        QCOMPARE(viewport->cursor().shape(), Qt::SizeAllCursor);
+        QTest::mouseRelease(viewport, Qt::LeftButton, Qt::NoModifier, end);
+    };
+
+    QCOMPARE(layout.pages().first().pictures.size(), 1);
+    const auto original = layout.pages().first().pictures.first().rect;
+    drag(original.center(), {85, 63});
+    QCOMPARE(layout.pages().first().pictures.size(), 1);
+    const auto floating = layout.pages().first().pictures.first().rect;
+    QVERIFY(QLineF(original.topLeft() + QPointF(85, 63), floating.topLeft()).length() < 2);
+
+    QVERIFY(editor.selectedShape() && editor.selectedShape()->text);
+    const auto region = ShapeGeometry::textRect(ShapePreset::Triangle, floating, *editor.selectedShape()->text);
+    const auto inside = region.topLeft() + QPointF(2, 7);
+    QTest::mouseClick(viewport, Qt::LeftButton, Qt::NoModifier, screen(inside));
+    QVERIFY(editor.isEditingTextBox());
+    QInputMethodQueryEvent caretQuery(Qt::ImCursorRectangle);
+    QApplication::sendEvent(&editor, &caretQuery);
+    const auto caret = caretQuery.value(Qt::ImCursorRectangle).toRectF();
+    QVERIFY(!caret.isEmpty());
+    const QPointF caretPosition = (caret.center() - viewport->pos() - origin()) / scale;
+    QVERIFY(region.contains(caretPosition));
+
+    // Drag from the selection border where the triangle itself has no fill.
+    drag(floating.topLeft() + QPointF(floating.width() / 4, -1), {42, 27});
+    QVERIFY(!editor.isEditingTextBox());
+    const auto moved = layout.pages().first().pictures.first().rect;
+    QVERIFY(QLineF(floating.topLeft() + QPointF(42, 27), moved.topLeft()).length() < 2);
+    QCOMPARE(editor.selectedShape()->text->plainText(), u"Test"_s);
+    editor.undo();
+    QCOMPARE(layout.pages().first().pictures.first().rect, floating);
+}
+
 void WordRegressionTests::movesInlinePictureBetweenTableCells()
 {
     DocxFile file;
@@ -989,6 +1838,192 @@ void WordRegressionTests::resizesPictureThroughRibbon()
     QVERIFY(qAbs(result->size.height() - 72) < 0.02);
     QTest::keyClick(editor, Qt::Key_Right);
     QVERIFY(!tabs->isTabVisible(tools));
+}
+
+void WordRegressionTests::formatsAndCompressesPictureThroughRibbon()
+{
+    MainWindow window;
+    window.resize(1150, 790);
+    window.show();
+    auto *editor = window.findChild<PagedEditor *>();
+    QVERIFY(editor);
+    DocxFile file;
+    editor->load(file);
+    QImage image(320, 160, QImage::Format_ARGB32);
+    image.fill(Qt::white);
+    {
+        QPainter paint(&image);
+        paint.fillRect(QRect(96, 50, 128, 60), QColor(30, 104, 222));
+    }
+    editor->insertPicture(image, u"可编辑图片"_s, true);
+    editor->setPictureSize({80, 40}, true);
+
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    QString error;
+    const auto beforePath = directory.filePath(u"before.docx"_s);
+    QVERIFY2(file.save(beforePath, editor->document(), error), qPrintable(error));
+    DocxFile original;
+    QVERIFY2(original.open(beforePath, error), qPrintable(error));
+    editor->load(original);
+    editor->selectDrawingFromPane(0);
+    const auto trigger = [&](QStringView title, QStringView option) {
+        for (auto *button : window.findChildren<QToolButton *>()) {
+            if (button->accessibleName() != title || !button->menu() || !button->isVisible())
+                continue;
+            for (auto *action : button->menu()->actions()) {
+                if (action->text() == option) {
+                    action->trigger();
+                    return;
+                }
+            }
+        }
+        QFAIL(qPrintable(u"找不到图片工具 %1 / %2"_s.arg(title, option)));
+    };
+    trigger(u"更正", u"提亮");
+    trigger(u"颜色", u"灰度");
+    trigger(u"透明度", u"30%");
+    trigger(u"边框", u"蓝色 · 2.25 磅");
+    trigger(u"效果", u"柔和阴影");
+    trigger(u"裁剪", u"正方形（1:1）");
+    editor->setPictureDescription(u"  白底蓝色图示  "_s);
+    const auto selected = editor->selectedPicture();
+    QVERIFY(selected);
+    QCOMPARE(selected->size, QSizeF(40, 40));
+    QCOMPARE(selected->appearance.crop, QMarginsF(0.25, 0, 0.25, 0));
+    QCOMPARE(selected->description, u"白底蓝色图示"_s);
+
+    QImage canvas(90, 90, QImage::Format_RGB32);
+    canvas.fill(Qt::white);
+    {
+        QPainter painter(&canvas);
+        PictureGeometry::paint(painter, QRectF(25, 25, 40, 40), *selected);
+    }
+    const auto center = canvas.pixelColor(45, 45);
+    QCOMPARE(center.red(), center.green());
+    QCOMPARE(center.green(), center.blue());
+    QVERIFY(center.red() < 200 && center.red() > 100);
+
+    const auto stylePath = directory.filePath(u"style.docx"_s);
+    QVERIFY2(original.save(stylePath, editor->document(), error), qPrintable(error));
+    ZipPackage baseline, styled;
+    QVERIFY2(readZip(beforePath, baseline, error), qPrintable(error));
+    QVERIFY2(readZip(stylePath, styled, error), qPrintable(error));
+    const auto media = u"word/media/humpk-picture-1.png"_s;
+    QCOMPARE(styled.value(media), baseline.value(media));
+
+    DocxFile format;
+    QVERIFY2(format.open(stylePath, error), qPrintable(error));
+    editor->load(format);
+    editor->selectDrawingFromPane(0);
+    const auto restored = editor->selectedPicture();
+    QVERIFY(restored);
+    QCOMPARE(restored->description, selected->description);
+    QCOMPARE(restored->appearance.crop, selected->appearance.crop);
+    QCOMPARE(restored->appearance.brightness, 0.2);
+    QCOMPARE(restored->appearance.opacity, 0.7);
+    QCOMPARE(restored->appearance.color, PictureColor::Grayscale);
+    QCOMPARE(restored->appearance.border, selected->appearance.border);
+    QVERIFY(restored->appearance.shadow);
+    QVERIFY(editor->removePictureBackground());
+    QCOMPARE(editor->selectedPicture()->image.pixels().pixelColor(0, 0).alpha(), 0);
+    QVERIFY(editor->compressPicture());
+    QCOMPARE(editor->selectedPicture()->image.size(), QSize(125, 63));
+    editor->undo();
+    editor->selectDrawingFromPane(0);
+    QVERIFY(editor->selectedPicture());
+    QCOMPARE(editor->selectedPicture()->image.size(), image.size());
+    editor->redo();
+
+    const auto compressedPath = directory.filePath(u"compressed.docx"_s);
+    QVERIFY2(format.save(compressedPath, editor->document(), error), qPrintable(error));
+    ZipPackage compressed;
+    QVERIFY2(readZip(compressedPath, compressed, error), qPrintable(error));
+    QVERIFY(!compressed.contains(media));
+    QVERIFY(compressed.value(u"word/media/humpk-picture-2.png"_s).size() < styled.value(media).size());
+    DocxFile reopened;
+    QVERIFY2(reopened.open(compressedPath, error), qPrintable(error));
+    editor->load(reopened);
+    editor->selectDrawingFromPane(0);
+    QCOMPARE(editor->selectedPicture()->appearance.crop, selected->appearance.crop);
+    QCOMPARE(editor->selectedPicture()->size, selected->size);
+    QCOMPARE(editor->selectedPicture()->image.size(), QSize(125, 63));
+
+    QImage replacement(60, 90, QImage::Format_RGB32);
+    replacement.fill(Qt::green);
+    editor->replacePictureImage(replacement);
+    QCOMPARE(editor->selectedPicture()->size, selected->size);
+    QCOMPARE(editor->selectedPicture()->name, u"可编辑图片"_s);
+    QVERIFY(qAbs(editor->selectedPicture()->appearance.crop.top() - 1.0 / 6) < 0.001);
+
+    // A copied picture can share the original media relationship.
+    const auto bodyPart = u"word/document.xml"_s;
+    QDomDocument xml;
+    QVERIFY(xml.setContent(styled.value(bodyPart), QDomDocument::ParseOption::PreserveSpacingOnlyNodes));
+    const auto sourceRun = xml.elementsByTagName(u"w:r"_s).item(0).toElement();
+    QVERIFY(!sourceRun.isNull());
+    auto duplicate = sourceRun.cloneNode(true).toElement();
+    auto properties = duplicate.elementsByTagName(u"wp:docPr"_s).item(0).toElement();
+    QVERIFY(!properties.isNull());
+    properties.setAttribute(u"id"_s, 2);
+    sourceRun.parentNode().insertAfter(duplicate, sourceRun);
+    styled[bodyPart] = xml.toByteArray(-1);
+    const auto sharedPath = directory.filePath(u"shared.docx"_s);
+    QVERIFY2(writeZip(sharedPath, styled, error), qPrintable(error));
+    DocxFile shared;
+    QVERIFY2(shared.open(sharedPath, error), qPrintable(error));
+    editor->load(shared);
+    editor->selectDrawingFromPane(0);
+    editor->replacePictureImage(replacement);
+    const auto replacedPath = directory.filePath(u"replaced.docx"_s);
+    QVERIFY2(shared.save(replacedPath, editor->document(), error), qPrintable(error));
+    DocxFile replaced;
+    QVERIFY2(replaced.open(replacedPath, error), qPrintable(error));
+    const auto &runs = std::get<Paragraph>(replaced.model().body.blocks.first()).runs;
+    QCOMPARE(runs.size(), 2);
+    QCOMPARE(runs.at(0).picture->image.size(), replacement.size());
+    QCOMPARE(runs.at(1).picture->image.size(), image.size());
+}
+
+void WordRegressionTests::arrangesPicturesOnPage()
+{
+    DocxFile file;
+    PagedEditor editor;
+    editor.load(file);
+    QImage image(32, 32, QImage::Format_RGB32);
+    image.fill(Qt::blue);
+    for (const auto &name : {u"左"_s, u"中"_s, u"右"_s})
+        editor.insertPicture(image, name);
+    const auto place = [&](int position, AnchorAlignment horizontal) {
+        editor.selectDrawingFromPane(position);
+        editor.setPictureWrapping(PictureWrap::None);
+        editor.alignPicture(AnchorReference::Margin, horizontal, AnchorAlignment::Start);
+    };
+    place(0, AnchorAlignment::Start);
+    place(1, AnchorAlignment::Start);
+    place(2, AnchorAlignment::End);
+    editor.moveSelectedPictureLayer(1, true);
+    QCOMPARE(editor.drawingEntries().last().position, 2);
+    editor.moveSelectedPictureLayer(-1, true);
+    QCOMPARE(editor.drawingEntries().first().position, 2);
+    editor.undo();
+    QCOMPARE(editor.drawingEntries().last().position, 2);
+
+    editor.selectDrawingFromPane(1);
+    QVERIFY(editor.canDistributePictures());
+    editor.distributePictures(Qt::Horizontal);
+    QImage device(1, 1, QImage::Format_RGB32);
+    device.setDotsPerMeterX(3780);
+    device.setDotsPerMeterY(3780);
+    DocumentLayout layout(editor.document(), device);
+    layout.setSections(file.sections());
+    const auto &page = layout.pages().first();
+    QCOMPARE(page.pictures.size(), 3);
+    for (const auto &picture : page.pictures) {
+        const auto expected = picture.position == 0 ? page.body.left()
+            : picture.position == 2 ? page.body.right() - 32 : page.body.center().x() - 16;
+        QVERIFY(qAbs(picture.rect.left() - expected) < 0.1);
+    }
 }
 
 void WordRegressionTests::paintsPictureWithinTableCell()
@@ -1428,6 +2463,8 @@ void WordRegressionTests::scrollsRibbonWithoutBottomBar()
     auto *tabs = window.findChild<QTabBar *>(u"ribbonTabs"_s);
     auto *pages = window.findChild<QStackedWidget *>(u"ribbonPages"_s);
     QVERIFY(tabs && pages);
+    QVERIFY(pages->findChildren<QLabel *>(u"ribbonGroupLabel"_s).isEmpty());
+    QCOMPARE(pages->height(), 73);
     auto *home = qobject_cast<QScrollArea *>(pages->currentWidget());
     QVERIFY(home);
     auto *bar = home->horizontalScrollBar();
@@ -1469,6 +2506,172 @@ void WordRegressionTests::scrollsRibbonWithoutBottomBar()
     auto *viewLeft = view->findChild<QToolButton *>(u"ribbonScrollLeft"_s);
     auto *viewRight = view->findChild<QToolButton *>(u"ribbonScrollRight"_s);
     QVERIFY(viewLeft && viewRight && !viewLeft->isVisible() && !viewRight->isVisible());
+}
+
+void WordRegressionTests::opensPrintPreviewFromRibbon()
+{
+    MainWindow window;
+    window.show();
+    auto *editor = window.findChild<PagedEditor *>();
+    QVERIFY(editor);
+    QInputMethodEvent input;
+    input.setCommitString(u"第一页"_s);
+    QCoreApplication::sendEvent(editor, &input);
+    editor->insertPageBreak();
+    input.setCommitString(u"第二页"_s);
+    QCoreApplication::sendEvent(editor, &input);
+    const auto text = editor->document().toPlainText();
+    const int selectedText = int(text.indexOf(u"第一页"));
+    QVERIFY(selectedText >= 0);
+    editor->jumpToText(selectedText, selectedText + 2);
+    editor->jumpToPage(1);
+    auto *print = window.findChild<QAction *>(u"printDocument"_s);
+    QVERIFY(print && print->isEnabled());
+    QCOMPARE(print->shortcut(), QKeySequence(QKeySequence::Print));
+    const auto buttons = window.findChildren<QToolButton *>();
+    const auto button = std::ranges::find_if(buttons, [print](const auto *candidate) {
+        return candidate->defaultAction() == print;
+    });
+    QVERIFY(button != buttons.end() && (*button)->isEnabled());
+
+    int initialPage = 0;
+    int lastPage = 0;
+    bool previewChanged = false;
+    bool printerListMatches = false;
+    bool invalidRangeBlocked = false;
+    bool validRangeAllowed = false;
+    bool selectionPreviewed = false;
+    QTimer::singleShot(0, &window, [&] {
+        auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+        if (!dialog)
+            return;
+        auto *page = dialog->findChild<QSpinBox *>(u"printPreviewPageNumber"_s);
+        auto *paper = dialog->findChild<QWidget *>(u"printPreviewPage"_s);
+        if (page && paper) {
+            initialPage = page->value();
+            const auto first = paper->grab().toImage();
+            lastPage = page->maximum();
+            page->stepUp();
+            previewChanged = paper->grab().toImage() != first;
+            auto *printers = dialog->findChild<QComboBox *>(u"printPrinter"_s);
+            auto *submit = dialog->findChild<QPushButton *>(u"printSubmit"_s);
+            if (printers && submit) {
+                QStringList names;
+                for (int i = 0; i < printers->count(); ++i) {
+                    if (printers->itemData(i).isValid())
+                        names.append(printers->itemData(i).toString());
+                }
+                printerListMatches = names == QPrinterInfo::availablePrinterNames()
+                    && submit->isEnabled() == !names.isEmpty();
+            }
+            auto *scopes = dialog->findChild<QButtonGroup *>(u"printScope"_s);
+            auto *range = dialog->findChild<QLineEdit *>(u"printPageRange"_s);
+            auto *pdf = dialog->findChild<QPushButton *>(u"printSavePdf"_s);
+            if (scopes && range && pdf) {
+                for (auto *choice : scopes->buttons()) {
+                    if (choice->text() == u"自定义范围") {
+                        choice->click();
+                        range->setText(u"2, 3"_s);
+                        invalidRangeBlocked = !pdf->isEnabled();
+                        range->setText(u"２"_s);
+                        validRangeAllowed = pdf->isEnabled();
+                    } else if (choice->text() == u"所选内容") {
+                        choice->click();
+                        selectionPreviewed = choice->isChecked() && page->maximum() == 1
+                            && paper->grab().toImage() != first;
+                    }
+                }
+            }
+        }
+        dialog->reject();
+    });
+    (*button)->click();
+    QCOMPARE(initialPage, 1);
+    QCOMPARE(lastPage, 2);
+    QVERIFY(previewChanged);
+    QVERIFY(printerListMatches);
+    QVERIFY(invalidRangeBlocked);
+    QVERIFY(validRangeAllowed);
+    QVERIFY(selectionPreviewed);
+    QCOMPARE(editor->document().toPlainText(), text);
+    QCOMPARE(editor->viewportPage(), 1);
+}
+
+void WordRegressionTests::printsPageRangesAndExportsMixedPaperSizes()
+{
+    QTextDocument source;
+    QTextCursor cursor(&source);
+    auto first = cursor.blockFormat();
+    first.setProperty(DocumentBlock::SectionEnd, true);
+    cursor.setBlockFormat(first);
+    cursor.insertText(u"First page  "_s);
+    cursor.insertBlock(first);
+    cursor.insertText(u"Second page"_s);
+    cursor.insertBlock(QTextBlockFormat());
+    cursor.insertText(u"Third page"_s);
+
+    QImage device(1, 1, QImage::Format_ARGB32_Premultiplied);
+    device.setDotsPerMeterX(3780);
+    device.setDotsPerMeterY(3780);
+    DocumentLayout layout(source, device);
+    PageSection portrait;
+    portrait.paper = QSizeF(816, 1056);
+    portrait.margins = QMarginsF(96, 96, 96, 96);
+    auto landscape = portrait;
+    landscape.paper.transpose();
+    auto custom = portrait;
+    custom.paper = QSizeF(768, 864);
+    layout.setSections({portrait, landscape, custom});
+    const DocumentPrinting normal(layout);
+    const auto pageImage = [](const DocumentPrinting &printing) {
+        QImage image(408, 528, QImage::Format_ARGB32_Premultiplied);
+        image.fill(Qt::white);
+        QPainter painter(&image);
+        printing.paintPage(painter, 1, image.rect());
+        painter.end();
+        return image;
+    };
+    const auto printed = pageImage(normal);
+    layout.setShowEditingMarks(true);
+    const DocumentPrinting clean(layout);
+    QCOMPARE(pageImage(clean), printed);
+    QCOMPARE(clean.pageCount(), 3);
+
+    QBuffer pdf;
+    QVERIFY(pdf.open(QIODevice::WriteOnly));
+    QVERIFY(clean.writePdf(pdf, u"Mixed paper"_s));
+    const QRegularExpression pageBox(uR"(/MediaBox\s*\[0 0 (\d+(?:\.\d+)?) (\d+(?:\.\d+)?)\])"_s);
+    const auto mediaBoxes = [&](const QByteArray &data) {
+        QList<QSize> sizes;
+        for (const auto &match : pageBox.globalMatch(QString::fromLatin1(data)))
+            sizes.append({qRound(match.captured(1).toDouble()), qRound(match.captured(2).toDouble())});
+        return sizes;
+    };
+    QCOMPARE(mediaBoxes(pdf.data()), (QList<QSize>{{612, 792}, {792, 612}, {576, 648}}));
+
+    const auto range = DocumentPrinting::parsePageRanges(u"３、1–1，3"_s, clean.pageCount());
+    QVERIFY(range);
+    QCOMPARE(range->toString(), u"1,3"_s);
+    QBuffer subset;
+    QVERIFY(subset.open(QIODevice::WriteOnly));
+    QVERIFY(clean.writePdf(subset, u"Selected pages"_s, *range));
+    QCOMPARE(mediaBoxes(subset.data()), (QList<QSize>{{612, 792}, {576, 648}}));
+
+    for (const QString &invalid : {u""_s, u"0"_s, u"1,3-2"_s, u"4"_s, u"2,"_s, u"1,,3"_s, u"2147483648"_s})
+        QVERIFY2(!DocumentPrinting::parsePageRanges(invalid, clean.pageCount()), qPrintable(invalid));
+
+    QTemporaryDir folder;
+    QVERIFY(folder.isValid());
+    const auto path = folder.filePath(u"Page range.pdf"_s);
+    QPrinter printer(QPrinter::HighResolution);
+    printer.setOutputFormat(QPrinter::PdfFormat);
+    printer.setOutputFileName(path);
+    QVERIFY(printer.setPageLayout(clean.paperLayout(2)));
+    printer.setFromTo(2, 2);
+    QVERIFY(clean.print(printer, 1));
+    QFile selected(path);
+    QVERIFY(selected.open(QIODevice::ReadOnly));
+    QCOMPARE(mediaBoxes(selected.readAll()), (QList<QSize>{{792, 612}}));
 }
 
 void WordRegressionTests::tableLayoutFollowsSelectionAndSavesProperties()
@@ -1679,13 +2882,6 @@ void WordRegressionTests::insertsTableFromToolbarAndMenuBar()
     };
     QCOMPARE(drawnTableRules(), 0);
 
-    QTextBlockFormat paragraph;
-    paragraph.setTextIndent(32);
-    editor->formatParagraph(paragraph);
-    QInputMethodEvent chinese;
-    chinese.setCommitString(u"中文段落内容，用于验证缩进后的表格宽度。"_s.repeated(3));
-    QApplication::sendEvent(editor, &chinese);
-    editor->setZoom(150);
     const auto chooseGridCell = [&](int rows, int columns) {
         QTest::mouseClick(tableButton, Qt::LeftButton);
         QTRY_VERIFY(grid->isVisible());
@@ -1698,10 +2894,66 @@ void WordRegressionTests::insertsTableFromToolbarAndMenuBar()
         QVERIFY(cell && cell->isEnabled());
         QTest::mouseClick(cell, Qt::LeftButton);
     };
-    chooseGridCell(7, 8);
     const auto firstTable = [&] {
         return qobject_cast<QTextTable *>(editor->document().rootFrame()->childFrames().value(0));
     };
+
+    chooseGridCell(3, 4);
+    QVERIFY(firstTable());
+    QCOMPARE(firstTable()->rows(), 3);
+    QCOMPARE(firstTable()->columns(), 4);
+    QVERIFY(editor->isInTable());
+    QTRY_COMPARE(drawnTableRules(), 4);
+    editor->undo();
+    QVERIFY(!firstTable());
+    QCOMPARE(editor->document().toPlainText(), QString{});
+
+    const auto chooseDialogSize = [&](int rows, int columns) {
+        bool configured = false;
+        QTimer::singleShot(0, &window, [&] {
+            auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            if (!dialog)
+                return;
+            const auto fields = dialog->findChildren<QSpinBox *>();
+            auto *buttons = dialog->findChild<QDialogButtonBox *>();
+            if (fields.size() != 2 || !buttons) {
+                dialog->reject();
+                return;
+            }
+            fields.at(0)->setFocus();
+            fields.at(0)->selectAll();
+            QTest::keyClicks(fields.at(0), QString::number(rows));
+            fields.at(1)->setFocus();
+            fields.at(1)->selectAll();
+            QTest::keyClicks(fields.at(1), QString::number(columns));
+            configured = true;
+            buttons->button(QDialogButtonBox::Ok)->click();
+        });
+        insertDialog->trigger();
+        QVERIFY(configured);
+    };
+    window.resize(900, 620);
+    chooseDialogSize(2, 2);
+    QVERIFY(firstTable());
+    QCOMPARE(firstTable()->rows(), 2);
+    QCOMPARE(firstTable()->columns(), 2);
+    QTRY_COMPARE(drawnTableRules(), 3);
+    QTest::keyClicks(editor, "First");
+    QCOMPARE(firstTable()->cellAt(0, 0).firstCursorPosition().block().text(), u"First"_s);
+    editor->undo();
+    editor->undo();
+    QVERIFY(!firstTable());
+    QCOMPARE(editor->document().toPlainText(), QString{});
+    window.resize(1320, 860);
+
+    QTextBlockFormat paragraph;
+    paragraph.setTextIndent(32);
+    editor->formatParagraph(paragraph);
+    QInputMethodEvent chinese;
+    chinese.setCommitString(u"中文段落内容，用于验证缩进后的表格宽度。"_s.repeated(3));
+    QApplication::sendEvent(editor, &chinese);
+    editor->setZoom(150);
+    chooseGridCell(7, 8);
     auto *table = firstTable();
     QVERIFY(table);
     QCOMPARE(table->rows(), 7);
@@ -1758,34 +3010,264 @@ void WordRegressionTests::insertsTableFromToolbarAndMenuBar()
     // At the page break the viewport can include the preceding page edge and its shadow.
     QVERIFY(drawnTableRules() <= 2);
 
-    bool configured = false;
-    QTimer::singleShot(0, &window, [&] {
-        auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
-        if (!dialog)
-            return;
-        const auto fields = dialog->findChildren<QSpinBox *>();
-        auto *buttons = dialog->findChild<QDialogButtonBox *>();
-        if (fields.size() != 2 || !buttons) {
-            dialog->reject();
-            return;
-        }
-        fields.at(0)->setFocus();
-        fields.at(0)->selectAll();
-        QTest::keyClicks(fields.at(0), "12");
-        fields.at(1)->setFocus();
-        fields.at(1)->selectAll();
-        QTest::keyClicks(fields.at(1), "4");
-        configured = true;
-        buttons->button(QDialogButtonBox::Ok)->click();
-    });
-    insertDialog->trigger();
-    QVERIFY(configured);
+    chooseDialogSize(12, 4);
     table = firstTable();
     QVERIFY(table);
     QCOMPARE(table->rows(), 12);
     QCOMPARE(table->columns(), 4);
     QCOMPARE(editor->currentPage(), 2);
     QTRY_VERIFY(drawnTableRules() >= 13);
+}
+
+void WordRegressionTests::dragsCellBordersAndReopens()
+{
+    DocxFile file;
+    PagedEditor editor;
+    editor.resize(1080, 780);
+    editor.load(file);
+    editor.show();
+    editor.insertTable(3, 3);
+    auto *table = qobject_cast<QTextTable *>(editor.document().rootFrame()->childFrames().value(0));
+    QVERIFY(table);
+
+    QImage device(1, 1, QImage::Format_ARGB32_Premultiplied);
+    device.setDotsPerMeterX(3780);
+    device.setDotsPerMeterY(3780);
+    DocumentLayout layout(editor.document(), device);
+    layout.setSections(file.sections());
+    const qreal scale = editor.logicalDpiX() / 96.0;
+    auto *viewport = editor.viewport();
+    const auto onScreen = [&](QPointF point) {
+        const auto &paper = layout.pages().first().paper;
+        const QPointF origin(qMax(24.0, (viewport->width() - paper.width() * scale) / 2)
+            - editor.horizontalScrollBar()->value(), 24 - editor.verticalScrollBar()->value());
+        return (origin + point * scale).toPoint();
+    };
+    const auto cell = [&](int row, int col) {
+        return layout.locateCursor(table->cellAt(row, col).firstPosition()).rect;
+    };
+    const auto columnEdge = [&](int rightCell) {
+        const auto caret = cell(0, rightCell);
+        return onScreen(QPointF(caret.left() - 5.5, caret.center().y()));
+    };
+    const auto drag = [&](QPoint start, QPoint delta, Qt::CursorShape shape,
+                          Qt::KeyboardModifiers modifiers = Qt::NoModifier, bool cancel = false) {
+        QVERIFY(viewport->rect().contains(start));
+        QMouseEvent hover(QEvent::MouseMove, start, viewport->mapToGlobal(start),
+                          Qt::NoButton, Qt::NoButton, modifiers);
+        QApplication::sendEvent(viewport, &hover);
+        QCOMPARE(viewport->cursor().shape(), shape);
+        const auto end = start + (QPointF(delta) * scale).toPoint();
+        QTest::mousePress(viewport, Qt::LeftButton, modifiers, start);
+        const int revision = editor.document().revision();
+        QMouseEvent move(QEvent::MouseMove, end, viewport->mapToGlobal(end),
+                         Qt::NoButton, Qt::LeftButton, modifiers);
+        QApplication::sendEvent(viewport, &move);
+        QCOMPARE(viewport->cursor().shape(), shape);
+        QCOMPARE(editor.document().revision(), revision);
+        if (cancel)
+            QTest::keyClick(&editor, Qt::Key_Escape);
+        QTest::mouseRelease(viewport, Qt::LeftButton, modifiers, end);
+    };
+    const auto widths = [&] { return layout.tableColumnWidths(table->firstPosition()); };
+    const auto compareWidths = [&](const QList<qreal> &expected) {
+        const auto actual = widths();
+        QCOMPARE(actual.size(), expected.size());
+        for (qsizetype i = 0; i < actual.size(); ++i)
+            QVERIFY2(qAbs(actual.at(i) - expected.at(i)) <= 1,
+                     qPrintable(u"列 %1 为 %2，期望 %3"_s.arg(i).arg(actual.at(i)).arg(expected.at(i))));
+    };
+    const auto initial = widths();
+    QCOMPARE(initial.size(), 3);
+
+    using Edge = DocumentLayout::TableResizeEdge;
+    const auto columnGuide = layout.tableResizeGuideAt(0, QPointF(cell(0, 1).left() - 5.5, cell(0, 1).center().y()), 3);
+    QVERIFY(columnGuide);
+    QCOMPARE(columnGuide->edge, Edge::Column);
+    QVERIFY(columnGuide->line.y1() < cell(0, 0).center().y());
+    QVERIFY(columnGuide->line.y2() > cell(2, 0).center().y());
+    const auto rowGuide = layout.tableResizeGuideAt(0, QPointF(cell(1, 0).left() + 30, cell(1, 0).top() - 5.5), 3);
+    QVERIFY(rowGuide);
+    QCOMPARE(rowGuide->edge, Edge::Row);
+    QVERIFY(rowGuide->line.x1() < cell(0, 0).left());
+    QVERIFY(rowGuide->line.x2() > cell(0, 2).left() + initial.last() / 2);
+
+    // The default table already fills the available width.
+    drag(columnEdge(1), {24, 0}, Qt::SizeHorCursor);
+    compareWidths({initial.at(0) + 24, initial.at(1), initial.at(2) - 24});
+    editor.undo();
+    QCOMPARE(widths(), initial);
+
+    drag(columnEdge(1), {-24, 0}, Qt::SizeHorCursor, Qt::NoModifier, true);
+    QCOMPARE(widths(), initial);
+    drag(columnEdge(1), {-24, 0}, Qt::SizeHorCursor);
+    compareWidths({initial.at(0) - 24, initial.at(1), initial.at(2)});
+    editor.undo();
+    QCOMPARE(widths(), initial);
+    editor.redo();
+    compareWidths({initial.at(0) - 24, initial.at(1), initial.at(2)});
+
+    const auto lastCell = cell(0, 2);
+    const auto rightEdge = onScreen(QPointF(lastCell.left() - 5.5 + widths().last(), lastCell.center().y()));
+    drag(rightEdge, {36, 0}, Qt::SizeHorCursor);
+    compareWidths({initial.at(0) - 24, initial.at(1), initial.at(2) + 24});
+    editor.undo();
+    editor.undo();
+    QCOMPARE(widths(), initial);
+
+    drag(columnEdge(1), {24, 0}, Qt::SizeHorCursor, Qt::ShiftModifier);
+    compareWidths({initial.at(0) + 24, initial.at(1) - 24, initial.at(2)});
+    editor.undo();
+    drag(columnEdge(1), {20, 0}, Qt::SizeHorCursor, Qt::ControlModifier);
+    compareWidths({initial.at(0) + 20, initial.at(1) - 10, initial.at(2) - 10});
+
+    const auto beforeIndent = widths();
+    drag(columnEdge(0), {12, 0}, Qt::SizeHorCursor);
+    QCOMPARE(table->format().leftMargin(), 12.0);
+    compareWidths({beforeIndent.at(0) - 12, beforeIndent.at(1), beforeIndent.at(2)});
+
+    const auto beforeRow = cell(1, 0);
+    drag(onScreen(QPointF(beforeRow.left() + 30, beforeRow.top() - 5.5)), {0, 28}, Qt::SizeVerCursor);
+    const auto rowFormat = table->cellAt(0, 0).format();
+    const auto rowHeight = rowFormat.doubleProperty(TableCellMinimumHeight);
+    QVERIFY(rowHeight >= 50);
+    QVERIFY(cell(1, 0).top() >= beforeRow.top() + 24);
+    const auto savedWidths = widths();
+
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const auto path = directory.filePath(u"拖动调整表格.docx"_s);
+    QString error;
+    QVERIFY2(file.save(path, editor.document(), error), qPrintable(error));
+    DocxFile reopened;
+    QVERIFY2(reopened.open(path, error), qPrintable(error));
+    const auto *model = std::get_if<std::shared_ptr<const Table>>(&reopened.model().body.blocks.first());
+    QVERIFY(model);
+    QCOMPARE((*model)->indent.rawValue(), 12.0);
+    QCOMPARE((*model)->rows.first().heightRule, TableRowHeightRule::Minimum);
+    QVERIFY(qAbs((*model)->rows.first().height - rowHeight) < 0.1);
+
+    editor.load(reopened);
+    layout.setSections(reopened.sections());
+    table = qobject_cast<QTextTable *>(editor.document().rootFrame()->childFrames().value(0));
+    QVERIFY(table);
+    compareWidths(savedWidths);
+}
+
+void WordRegressionTests::findsResizeEdgesOnContinuedTables()
+{
+    DocxFile file;
+    PagedEditor editor;
+    editor.load(file);
+    editor.insertTable(18, 3);
+    editor.toggleTableHeader();
+    const auto *table = qobject_cast<QTextTable *>(editor.document().rootFrame()->childFrames().value(0));
+    QVERIFY(table);
+    QCOMPARE(table->format().headerRowCount(), 1);
+
+    QImage device(1, 1, QImage::Format_ARGB32_Premultiplied);
+    device.setDotsPerMeterX(3780);
+    device.setDotsPerMeterY(3780);
+    DocumentLayout layout(editor.document(), device);
+    PageSection section;
+    section.paper = QSizeF(360, 260);
+    section.margins = QMarginsF(24, 24, 24, 24);
+    layout.setSections({section});
+    QVERIFY(layout.pages().size() > 2);
+
+    using Edge = DocumentLayout::TableResizeEdge;
+    const auto column = layout.locateCursor(table->cellAt(0, 1).firstPosition()).rect.left() - 5.5;
+    const auto &second = layout.pages().at(1);
+    const auto repeatedHeader = layout.tableResizeGuideAt(1, QPointF(column, second.body.top() + 12), 3);
+    QVERIFY(repeatedHeader);
+    QCOMPARE(repeatedHeader->edge, Edge::Column);
+    QCOMPARE(repeatedHeader->index, 0);
+    QVERIFY(repeatedHeader->line.y1() >= second.body.top());
+    QVERIFY(repeatedHeader->line.y2() <= second.body.bottom());
+    QVERIFY(repeatedHeader->line.y2() > second.body.center().y());
+
+    const auto &first = layout.pages().first();
+    QVERIFY(!first.tablePageBorders.isEmpty());
+    const auto cut = first.tablePageBorders.first().line.center();
+    const auto cutGuide = layout.tableResizeGuideAt(0, cut, 3);
+    QVERIFY(!cutGuide || cutGuide->edge != Edge::Row);
+
+    bool foundContinuationRow = false;
+    for (int row = 1; row < table->rows() - 1; ++row) {
+        const auto current = layout.locateCursor(table->cellAt(row, 0).firstPosition());
+        const auto next = layout.locateCursor(table->cellAt(row + 1, 0).firstPosition());
+        if (current.page != 1 || next.page != 1)
+            continue;
+        const auto guide = layout.tableResizeGuideAt(1, QPointF(next.rect.left() + 30, next.rect.top() - 5.5), 3);
+        QVERIFY(guide);
+        QCOMPARE(guide->edge, Edge::Row);
+        QCOMPARE(guide->index, row);
+        foundContinuationRow = true;
+        break;
+    }
+    QVERIFY(foundContinuationRow);
+}
+
+void WordRegressionTests::keepsEditableLineAfterInsertedTable()
+{
+    DocxFile file;
+    PagedEditor editor;
+    editor.resize(1060, 760);
+    editor.load(file);
+    editor.show();
+    editor.insertTable(2, 2);
+    const auto firstTable = [&] {
+        return qobject_cast<QTextTable *>(editor.document().rootFrame()->childFrames().value(0));
+    };
+    const auto *table = firstTable();
+    QVERIFY(table);
+    const auto following = table->lastPosition() + 1;
+    QCOMPARE(editor.document().lastBlock().position(), following);
+    QVERIFY(editor.document().lastBlock().text().isEmpty());
+
+    QImage device(1, 1, QImage::Format_ARGB32_Premultiplied);
+    device.setDotsPerMeterX(3780);
+    device.setDotsPerMeterY(3780);
+    DocumentLayout layout(editor.document(), device);
+    layout.setSections(file.sections());
+    const auto lastCell = layout.locateCursor(table->lastPosition());
+    const auto afterTable = layout.locateCursor(following);
+    QCOMPARE(afterTable.page, lastCell.page);
+    QVERIFY(afterTable.rect.top() >= lastCell.rect.bottom());
+    QCOMPARE(layout.positionAt(afterTable.page, afterTable.rect.center(), -1), following);
+
+    for (int i = 0; i < 3; ++i)
+        QTest::keyClick(&editor, Qt::Key_Tab);
+    QVERIFY(editor.isInTable());
+    QTest::keyClick(&editor, Qt::Key_Right);
+    QVERIFY(!editor.isInTable());
+
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const auto path = directory.filePath(u"空表后的段落.docx"_s);
+    QString error;
+    QVERIFY2(file.save(path, editor.document(), error), qPrintable(error));
+    DocxFile reopened;
+    QVERIFY2(reopened.open(path, error), qPrintable(error));
+    QCOMPARE(reopened.model().body.blocks.size(), 2);
+    const auto *paragraph = std::get_if<Paragraph>(&reopened.model().body.blocks.last());
+    QVERIFY(paragraph);
+    QVERIFY(paragraph->runs.isEmpty());
+
+    editor.load(reopened);
+    layout.setSections(reopened.sections());
+    table = firstTable();
+    QVERIFY(table);
+    const auto line = layout.locateCursor(table->lastPosition() + 1);
+    QCOMPARE(line.page, 0);
+    const qreal scale = editor.logicalDpiX() / 96.0;
+    const qreal paperWidth = reopened.sections().first().paper.width() * scale;
+    const qreal left = qMax(24.0, (editor.viewport()->width() - paperWidth) / 2);
+    const auto target = (QPointF(left, 24) + line.rect.center() * scale).toPoint();
+    QTest::mouseClick(editor.viewport(), Qt::LeftButton, Qt::NoModifier, target);
+    QVERIFY(!editor.isInTable());
+    QTest::keyClicks(&editor, "Below");
+    QCOMPARE(editor.document().lastBlock().text(), u"Below"_s);
 }
 
 void WordRegressionTests::preservesTablePageBreakOnReopen()
@@ -2132,10 +3614,15 @@ void WordRegressionTests::paintsWideTableInsideSectionMargins()
     layout.setSections({section});
     const int left = qCeil(section.margins.left());
     const int right = qFloor(section.paper.width() - section.margins.right());
-    QVERIFY(layout.pages().size() > 1);
+    const auto lastCell = layout.locateCursor(table->lastPosition());
+    QVERIFY(lastCell.page > 0);
+    const auto following = layout.locateCursor(table->lastPosition() + 1);
+    QCOMPARE(following.page, layout.pages().size() - 1);
+    QVERIFY(following.page == lastCell.page || following.page == lastCell.page + 1);
+    QCOMPARE(layout.positionAt(following.page, following.rect.center(), -1), table->lastPosition() + 1);
 
     int rules = 0;
-    for (int page = 0; page < layout.pages().size(); ++page) {
+    for (int page = 0; page <= lastCell.page; ++page) {
         QImage image(section.paper.toSize(), QImage::Format_ARGB32_Premultiplied);
         image.fill(Qt::white);
         {
@@ -2798,7 +4285,7 @@ void WordRegressionTests::pastesStructuredSelection()
     editor.load(reopened);
     QCOMPARE(editor.drawingEntries().size(), 2);
     QCOMPARE(editor.drawingEntries().first().drawing->shape->preset, ShapePreset::Star);
-    QCOMPARE(editor.drawingEntries().last().drawing->image.pixelColor(1, 1), QColor(Qt::magenta));
+    QCOMPARE(editor.drawingEntries().last().drawing->image.pixels().pixelColor(1, 1), QColor(Qt::magenta));
 }
 
 void WordRegressionTests::extendsSelectionByVisualColumn()
@@ -2893,10 +4380,12 @@ void WordRegressionTests::managesDrawingSelectionPane()
     auto *editor = window.findChild<PagedEditor *>();
     auto *pane = window.findChild<QDockWidget *>(u"drawingSelectionPane"_s);
     QVERIFY(editor && pane);
+    DocxFile file;
+    editor->load(file);
     editor->insertShape(ShapePreset::Ellipse, u"椭圆"_s);
-    editor->setPictureWrapping(PictureWrap::None);
+    drawOnPage(*editor, file, {20, 25}, {150, 95});
     editor->insertShape(ShapePreset::Star, u"星星"_s);
-    editor->setPictureWrapping(PictureWrap::None);
+    drawOnPage(*editor, file, {170, 25}, {300, 95});
     pane->toggleViewAction()->trigger();
     auto *items = pane->findChild<QListWidget *>();
     QVERIFY(items);
@@ -2909,7 +4398,6 @@ void WordRegressionTests::managesDrawingSelectionPane()
     editor->undo();
     QTRY_COMPARE(items->item(0)->text(), u"星星"_s);
     QTemporaryDir folder;
-    DocxFile file;
     const auto output = folder.filePath(u"visibility.docx"_s);
     QString error;
     QVERIFY2(file.save(output, editor->document(), error), qPrintable(error));
@@ -2919,67 +4407,265 @@ void WordRegressionTests::managesDrawingSelectionPane()
     QVERIFY(editor->drawingEntries().first().drawing->hidden);
 }
 
-void WordRegressionTests::insertsTextBoxWithIndependentEditor()
+void WordRegressionTests::formatsShapeRunsThroughEditor()
 {
+    MainWindow window;
+    window.resize(1120, 780);
+    window.show();
+    auto *editor = window.findChild<PagedEditor *>();
+    auto *tabs = window.findChild<QTabBar *>(u"ribbonTabs"_s);
+    QVERIFY(editor && tabs);
     DocxFile file;
-    PagedEditor editor;
-    editor.load(file);
-    editor.resize(950, 680);
-    editor.show();
-    QTest::keyClicks(&editor, "Body");
-    QTimer::singleShot(0, &editor, [&] {
-        auto *dialog = editor.findChild<QDialog *>(u"textRegionEditor"_s);
-        QVERIFY(dialog);
-        auto *text = dialog->findChild<QTextEdit *>();
-        QVERIFY(text);
-        text->insertPlainText(u"独立文本框\n第二行"_s);
-        text->selectAll();
-        QVERIFY(text->textCursor().hasSelection());
-        dialog->accept();
-    });
-    editor.insertTextBox();
-    QVERIFY(editor.document().firstBlock().text().startsWith(u"Body"));
-    QVERIFY(editor.selectedShape() && editor.selectedShape()->text);
+    editor->load(file);
+    QTest::keyClicks(editor, "Body");
+    editor->insertShape(ShapePreset::Rectangle, u"混排形状"_s);
+    drawOnPage(*editor, file, {30, 45}, {325, 170});
+    QTest::keyClicks(editor, "Alpha ");
+    QInputMethodEvent ime;
+    ime.setCommitString(u"中文"_s);
+    QApplication::sendEvent(editor, &ime);
+    QVERIFY(editor->isEditingTextBox() && editor->canFormat());
+    QCOMPARE(editor->selectedShape()->text->plainText(), u"Alpha 中文"_s);
+
+    const auto selectStart = [&](int length) {
+        QTest::keyClick(editor, Qt::Key_Home);
+        for (int i = 0; i < length; ++i)
+            QTest::keyClick(editor, Qt::Key_Right, Qt::ShiftModifier);
+        QVERIFY(editor->textBoxHasSelection());
+    };
+    selectStart(5);
+    tabs->setCurrentIndex(0);
+    auto *font = ribbonCombo(window, u"字体");
+    auto *size = ribbonCombo(window, u"字号");
+    QVERIFY(font && size && font->isEnabled() && size->isEnabled());
+    const auto pickSize = [&](int points) {
+        const int index = size->findData(double(points));
+        QVERIFY(index >= 0);
+        QVERIFY(QMetaObject::invokeMethod(size, "activated", Q_ARG(int, index)));
+    };
+    pickSize(22);
+    QTextCharFormat emphasis;
+    emphasis.setFontWeight(QFont::Bold);
+    emphasis.setFontFamilies({u"Times New Roman"_s});
+    emphasis.setProperty(DocumentBlock::LatinFont, u"Times New Roman"_s);
+    emphasis.setForeground(Qt::red);
+    editor->formatText(emphasis);
+    QCOMPARE(editor->characterFormat().fontPointSize(), 22.0);
+    const auto snapshot = editor->selectedShape()->text->paragraphs.first();
+    QVERIFY(snapshot.runs.size() >= 2);
+    QCOMPARE(snapshot.runs.first().text, u"Alpha"_s);
+    QCOMPARE(snapshot.runs.first().format.fontWeight(), int(QFont::Bold));
+    QCOMPARE(snapshot.runs.first().format.foreground().color(), QColor(Qt::red));
+    QCOMPARE(snapshot.runs.last().text, u" 中文"_s);
+    QVERIFY(snapshot.runs.last().format.fontPointSize() != 22.0);
+    editor->undo();
+    QCOMPARE(editor->selectedShape()->text->paragraphs.first().runs.first().format.fontPointSize(), 22.0);
+    editor->redo();
+    QCOMPARE(editor->selectedShape()->text->paragraphs.first().runs.first().format.foreground().color(), QColor(Qt::red));
+
+    // The shape uses the same paragraph command as body text.
+    editor->alignText(Qt::AlignHCenter);
+    QCOMPARE(editor->selectedShape()->text->paragraphs.first().format.alignment(), Qt::Alignment(Qt::AlignHCenter));
+    auto body = editor->document().toRawText();
+    body.remove(QChar::ObjectReplacementCharacter);
+    QCOMPARE(body, u"Body"_s);
 
     QTemporaryDir folder;
-    const auto output = folder.filePath(u"textbox.docx"_s);
+    QVERIFY(folder.isValid());
     QString error;
-    QVERIFY2(file.save(output, editor.document(), error), qPrintable(error));
-    DocxFile reopened;
-    QVERIFY2(reopened.open(output, error), qPrintable(error));
-    editor.load(reopened);
-    const auto entries = editor.drawingEntries();
-    QCOMPARE(entries.size(), 1);
-    QVERIFY(entries.first().drawing->shape && entries.first().drawing->shape->text);
-    QCOMPARE(entries.first().drawing->shape->text->text, u"独立文本框\n第二行"_s);
+    const auto originalPath = folder.filePath(u"shape-runs.docx"_s);
+    QVERIFY2(file.save(originalPath, editor->document(), error), qPrintable(error));
+    DocxFile opened;
+    QVERIFY2(opened.open(originalPath, error), qPrintable(error));
+    editor->load(opened);
+    const auto entry = editor->drawingEntries().first();
+    const auto &restored = entry.drawing->shape->text->paragraphs.first();
+    QCOMPARE(restored.plainText(), u"Alpha 中文"_s);
+    QCOMPARE(restored.format.alignment(), Qt::Alignment(Qt::AlignHCenter));
+    QCOMPARE(restored.runs.first().format.fontPointSize(), 22.0);
+    QCOMPARE(restored.runs.first().format.fontWeight(), int(QFont::Bold));
+    QCOMPARE(restored.runs.first().format.foreground().color(), QColor(Qt::red));
+    QCOMPARE(restored.runs.first().format.fontFamilies().toStringList().first(), u"Times New Roman"_s);
+    QVERIFY(restored.runs.last().format.fontPointSize() != 22.0);
 
-    QImage device(1, 1, QImage::Format_ARGB32);
+    editor->selectDrawingFromPane(entry.position);
+    editor->editSelectedTextBox();
+    QTest::keyClick(editor, Qt::Key_End);
+    QTest::keyClick(editor, Qt::Key_Left, Qt::ShiftModifier);
+    QTest::keyClick(editor, Qt::Key_Left, Qt::ShiftModifier);
+    QTextCharFormat chinese;
+    chinese.setFontPointSize(17);
+    chinese.setFontFamilies({u"Songti SC"_s});
+    chinese.setProperty(DocumentBlock::EastAsianFont, u"Songti SC"_s);
+    chinese.setForeground(Qt::blue);
+    editor->formatText(chinese);
+    editor->copy();
+    QVERIFY(QApplication::clipboard()->mimeData()->hasHtml());
+    QCOMPARE(QApplication::clipboard()->text(), u"中文"_s);
+
+    const auto updatedPath = folder.filePath(u"updated-shape-runs.docx"_s);
+    QVERIFY2(opened.save(updatedPath, editor->document(), error), qPrintable(error));
+    DocxFile updated;
+    QVERIFY2(updated.open(updatedPath, error), qPrintable(error));
+    editor->load(updated);
+    const auto revised = editor->drawingEntries().first().drawing->shape->text->paragraphs.first();
+    QCOMPARE(revised.plainText(), u"Alpha 中文"_s);
+    QCOMPARE(revised.runs.first().format.fontPointSize(), 22.0);
+    QCOMPARE(revised.runs.last().text, u"中文"_s);
+    QCOMPARE(revised.runs.last().format.fontPointSize(), 17.0);
+    QCOMPARE(revised.runs.last().format.foreground().color(), QColor(Qt::blue));
+    QCOMPARE(revised.runs.last().format.stringProperty(DocumentBlock::EastAsianFont), u"Songti SC"_s);
+
+    editor->selectDrawingFromPane(editor->drawingEntries().first().position);
+    editor->editSelectedTextBox();
+    QTest::keyClick(editor, Qt::Key_Return);
+    editor->paste();
+    const auto pasted = editor->selectedShape()->text->paragraphs;
+    QCOMPARE(pasted.size(), 2);
+    QCOMPARE(pasted.last().plainText(), u"中文"_s);
+    QCOMPARE(pasted.last().runs.first().format.fontPointSize(), 17.0);
+    QCOMPARE(pasted.last().runs.first().format.foreground().color(), QColor(Qt::blue));
+}
+
+void WordRegressionTests::drawsAndEditsTextBoxInPage()
+{
+    MainWindow window;
+    window.resize(1080, 760);
+    window.show();
+    auto *editor = window.findChild<PagedEditor *>();
+    auto *tabs = window.findChild<QTabBar *>(u"ribbonTabs"_s);
+    QVERIFY(editor && tabs);
+    DocxFile file;
+    editor->load(file);
+    QTest::keyClicks(editor, "Body");
+    const auto button = [&](QStringView label) {
+        const auto buttons = window.findChildren<QToolButton *>();
+        const auto found = std::ranges::find_if(buttons, [label](const auto *tool) {
+            return tool->isVisible() && tool->accessibleName() == label;
+        });
+        return found == buttons.end() ? nullptr : *found;
+    };
+    tabs->setCurrentIndex(1);
+    auto *shapes = button(u"形状");
+    QVERIFY(shapes && shapes->menu());
+    const auto choices = shapes->menu()->actions();
+    const auto horizontal = std::ranges::find_if(choices, [](const QAction *action) { return action->text() == u"绘制文本框"; });
+    const auto vertical = std::ranges::find_if(choices, [](const QAction *action) { return action->text() == u"绘制竖排文本框"; });
+    QVERIFY(horizontal != choices.end() && vertical != choices.end());
+    auto *viewport = editor->viewport();
+    (*horizontal)->trigger();
+    QCOMPARE(viewport->cursor().shape(), Qt::CrossCursor);
+    QTest::keyClick(editor, Qt::Key_Escape);
+    QCOMPARE(editor->drawingEntries().size(), 0);
+
+    QImage device(1, 1, QImage::Format_ARGB32_Premultiplied);
     device.setDotsPerMeterX(3780);
     device.setDotsPerMeterY(3780);
-    DocumentLayout layout(editor.document(), device);
+    DocumentLayout layout(editor->document(), device);
+    layout.setSections(file.sections());
+    const qreal scale = editor->logicalDpiX() / 96.0;
+    const auto onScreen = [&](QPointF point) {
+        const qreal paper = layout.pages().first().paper.width() * scale;
+        const QPointF origin(qMax(24.0, (viewport->width() - paper) / 2) - editor->horizontalScrollBar()->value(),
+                             24 - editor->verticalScrollBar()->value());
+        return (origin + point * scale).toPoint();
+    };
+    const auto body = layout.pages().first().body;
+    const auto from = onScreen(body.topLeft() + QPointF(35, 66));
+    const auto to = onScreen(body.topLeft() + QPointF(242, 195));
+    (*horizontal)->trigger();
+    QTest::mousePress(viewport, Qt::LeftButton, Qt::NoModifier, from);
+    QMouseEvent motion(QEvent::MouseMove, to, viewport->mapToGlobal(to), Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(viewport, &motion);
+    QTest::mouseRelease(viewport, Qt::LeftButton, Qt::NoModifier, to);
+    QVERIFY(editor->isEditingTextBox());
+    QCOMPARE(tabs->tabText(tabs->currentIndex()), u"文本框工具"_s);
+    QVERIFY(!editor->findChild<QDialog *>(u"textRegionEditor"_s));
+    QVERIFY(editor->selectedPicture()->anchor);
+    QVERIFY(qAbs(editor->selectedPicture()->size.width() - 207) < 2);
+    QVERIFY(button(u"更改形状") && button(u"形状样式") && button(u"文字方向") && button(u"对齐文本"));
+    QTest::keyClicks(editor, "Hello");
+    QTest::keyClick(editor, Qt::Key_Return);
+    QInputMethodEvent composition(u"zhong"_s, {});
+    QApplication::sendEvent(editor, &composition);
+    QCOMPARE(editor->selectedShape()->text->plainText(), u"Hello\n"_s);
+    QInputMethodEvent commit;
+    commit.setCommitString(u"中文输入"_s);
+    QApplication::sendEvent(editor, &commit);
+    QCOMPARE(editor->selectedShape()->text->plainText(), u"Hello\n中文输入"_s);
+    QCOMPARE(editor->document().toRawText().count(u"Body"), 1);
+    QVERIFY(!editor->document().toRawText().contains(u"中文输入"));
+    editor->undo();
+    QCOMPARE(editor->selectedShape()->text->plainText(), u"Hello\n"_s);
+    editor->redo();
+    QCOMPARE(editor->selectedShape()->text->plainText(), u"Hello\n中文输入"_s);
+
+    const auto runMenu = [&](QStringView tool, QStringView label) {
+        auto *actionButton = button(tool);
+        QVERIFY(actionButton && actionButton->menu());
+        const auto actions = actionButton->menu()->actions();
+        const auto action = std::ranges::find_if(actions, [label](const QAction *item) { return item->text() == label; });
+        QVERIFY(action != actions.end());
+        (*action)->trigger();
+    };
+    runMenu(u"对齐文本", u"居中");
+    editor->setShapePreset(ShapePreset::RoundedRectangle);
+    QCOMPARE(editor->selectedShape()->text->verticalAlignment, Qt::Alignment(Qt::AlignVCenter));
+    QTest::keyClick(editor, Qt::Key_Escape);
+    QVERIFY(!editor->isEditingTextBox());
+
+    (*vertical)->trigger();
+    drawOnPage(*editor, file, {315, 65}, {409, 245});
+    QVERIFY(editor->isEditingTextBox());
+    QCOMPARE(editor->selectedShape()->text->direction, TextBoxDirection::Vertical);
+    QInputMethodEvent verticalText;
+    verticalText.setCommitString(u"竖排文本"_s);
+    QApplication::sendEvent(editor, &verticalText);
+    QCOMPARE(editor->selectedShape()->text->plainText(), u"竖排文本"_s);
+
+    QTemporaryDir folder;
+    QVERIFY(folder.isValid());
+    const auto output = folder.filePath(u"textbox.docx"_s);
+    QString error;
+    QVERIFY2(file.save(output, editor->document(), error), qPrintable(error));
+    DocxFile reopened;
+    QVERIFY2(reopened.open(output, error), qPrintable(error));
+    editor->load(reopened);
     layout.setSections(reopened.sections());
-    const qreal scale = editor.logicalDpiX() / 96.0;
-    auto *viewport = editor.viewport();
-    const qreal width = reopened.sections().first().paper.width() * scale;
-    const QPointF origin(qMax(24.0, (viewport->width() - width) / 2), 24);
-    const auto point = (origin + layout.locateInlinePicture(entries.first().position).rect.center() * scale).toPoint();
-    QTimer::singleShot(0, &editor, [&] {
-        auto *dialog = editor.findChild<QDialog *>(u"textRegionEditor"_s);
-        if (!dialog)
-            return;
-        auto *text = dialog->findChild<QTextEdit *>();
-        text->selectAll();
-        text->insertPlainText(u"改过的文本框"_s);
-        dialog->accept();
-    });
-    QTest::mouseDClick(viewport, Qt::LeftButton, Qt::NoModifier, point);
-    const auto updated = editor.drawingEntries().first().drawing;
-    QCOMPARE(updated->shape->text->text, u"改过的文本框"_s);
-    QVERIFY2(reopened.save(output, editor.document(), error), qPrintable(error));
+    const auto entries = editor->drawingEntries();
+    QCOMPARE(entries.size(), 2);
+    const auto horizontalBox = std::ranges::find_if(entries, [](const auto &entry) { return entry.drawing->name == u"文本框"; });
+    const auto verticalBox = std::ranges::find_if(entries, [](const auto &entry) { return entry.drawing->name == u"竖排文本框"; });
+    QVERIFY(horizontalBox != entries.end() && verticalBox != entries.end());
+    QVERIFY(horizontalBox->drawing->shape->textBox && verticalBox->drawing->shape->textBox);
+    QCOMPARE(horizontalBox->drawing->shape->preset, ShapePreset::RoundedRectangle);
+    QCOMPARE(horizontalBox->drawing->shape->text->verticalAlignment, Qt::Alignment(Qt::AlignVCenter));
+    QCOMPARE(verticalBox->drawing->shape->text->direction, TextBoxDirection::Vertical);
+    const auto &placed = layout.pages().first().pictures;
+    const auto geometry = std::ranges::find(placed, horizontalBox->position, &PlacedPicture::position);
+    QVERIFY(geometry != placed.end());
+    QTest::mouseDClick(viewport, Qt::LeftButton, Qt::NoModifier, onScreen(geometry->rect.center()));
+    QVERIFY(editor->isEditingTextBox());
+    editor->selectAll();
+    QVERIFY(editor->textBoxHasSelection());
+    QVERIFY(invokeContextAction(*editor, {u"删除"_s}));
+    QCOMPARE(editor->drawingEntries().size(), 2);
+    QCOMPARE(editor->selectedShape()->text->plainText(), QString());
+    editor->undo();
+    QCOMPARE(editor->selectedShape()->text->plainText(), u"Hello\n中文输入"_s);
+    editor->selectAll();
+    QTest::keyClicks(editor, "Edited");
+    QCOMPARE(editor->selectedShape()->text->plainText(), u"Edited"_s);
+    runMenu(u"文字方向", u"竖排");
+    QVERIFY2(reopened.save(output, editor->document(), error), qPrintable(error));
     DocxFile edited;
     QVERIFY2(edited.open(output, error), qPrintable(error));
-    editor.load(edited);
-    QCOMPARE(editor.drawingEntries().first().drawing->shape->text->text, u"改过的文本框"_s);
+    editor->load(edited);
+    const auto changed = editor->drawingEntries();
+    const auto box = std::ranges::find_if(changed, [](const auto &entry) { return entry.drawing->name == u"文本框"; });
+    QVERIFY(box != changed.end());
+    QCOMPARE(box->drawing->shape->text->plainText(), u"Edited"_s);
+    QCOMPARE(box->drawing->shape->text->direction, TextBoxDirection::Vertical);
 }
 
 void WordRegressionTests::selectsTextPicturesAndTablesTogether()
@@ -3557,6 +5243,160 @@ void WordRegressionTests::scrollsWithWheelAndTrackpad()
     QVERIFY(!editor.document().isModified());
 }
 
+void WordRegressionTests::navigatesDocumentAndFitsView()
+{
+    MainWindow window;
+    window.resize(1120, 800);
+    window.show();
+    auto *editor = window.findChild<PagedEditor *>();
+    auto *ribbon = window.findChild<QWidget *>(u"ribbon"_s);
+    auto *ribbonTabs = window.findChild<QTabBar *>(u"ribbonTabs"_s);
+    auto *nav = window.findChild<QWidget *>(u"navigationPane"_s);
+    auto *navTabs = window.findChild<QTabWidget *>(u"navigationTabs"_s);
+    auto *headings = window.findChild<QTreeWidget *>(u"navigationHeadings"_s);
+    auto *pages = window.findChild<QListView *>(u"navigationPages"_s);
+    auto *results = window.findChild<QListView *>(u"navigationResults"_s);
+    auto *query = window.findChild<QLineEdit *>(u"navigationSearch"_s);
+    auto *pageNumber = window.findChild<QSpinBox *>(u"navigationPageNumber"_s);
+    auto *jump = window.findChild<QPushButton *>(u"navigationJump"_s);
+    auto *exitFocus = window.findChild<QPushButton *>(u"exitFocusView"_s);
+    auto *focus = window.findChild<QAction *>(u"viewFocus"_s);
+    auto *outline = window.findChild<QAction *>(u"viewHeadings"_s);
+    auto *actual = window.findChild<QAction *>(u"viewActualSize"_s);
+    auto *fitPage = window.findChild<QAction *>(u"viewFitPage"_s);
+    auto *fitWidth = window.findChild<QAction *>(u"viewFitWidth"_s);
+    auto *navCheck = window.findChild<QCheckBox *>(u"viewNavigationCheckBox"_s);
+    auto *rulerCheck = window.findChild<QCheckBox *>(u"viewRulerCheckBox"_s);
+    QVERIFY(editor && ribbon && ribbonTabs && nav && navTabs && headings && pages && results && query);
+    QVERIFY(pageNumber && jump && exitFocus && focus && outline && actual && fitPage && fitWidth && navCheck && rulerCheck);
+
+    QTextBlockFormat first;
+    first.setHeadingLevel(1);
+    QTextBlockFormat second;
+    second.setHeadingLevel(2);
+    second.setPageBreakPolicy(QTextFormat::PageBreak_AlwaysBefore);
+    QTextBlockFormat third;
+    third.setPageBreakPolicy(QTextFormat::PageBreak_AlwaysBefore);
+    QTextCursor text(&editor->document());
+    text.setBlockFormat(first);
+    text.insertText(u"Chapter one"_s);
+    text.insertBlock(second);
+    const int subsection = text.position();
+    text.insertText(u"Section two"_s);
+    text.insertBlock(third);
+    text.insertText(u"A searchable phrase"_s);
+    editor->document().setModified(false);
+
+    ribbonTabs->setCurrentIndex(4);
+    QVERIFY(navCheck->isVisible() && navCheck->isEnabled());
+    outline->trigger();
+    QVERIFY(nav->isVisible() && navCheck->isChecked());
+    QCOMPARE(navTabs->currentIndex(), 0);
+    QCOMPARE(headings->topLevelItemCount(), 1);
+    auto *section = headings->topLevelItem(0)->child(0);
+    QVERIFY(section);
+    QCOMPARE(section->text(0), u"Section two"_s);
+    QTest::mouseClick(headings->viewport(), Qt::LeftButton, Qt::NoModifier, headings->visualItemRect(section).center());
+    QCOMPARE(editor->Editor::cursor().position(), subsection);
+    QCOMPARE(editor->viewportPage(), 2);
+
+    navTabs->setCurrentIndex(1);
+    QCOMPARE(pages->model()->rowCount(), 3);
+    QVERIFY(!qvariant_cast<QIcon>(pages->model()->index(0, 0).data(Qt::DecorationRole)).isNull());
+    pageNumber->setValue(1);
+    QTest::mouseClick(jump, Qt::LeftButton);
+    QCOMPARE(editor->viewportPage(), 1);
+    QCOMPARE(editor->Editor::cursor().position(), subsection);
+    QVERIFY(QMetaObject::invokeMethod(pages, "activated", Q_ARG(QModelIndex, pages->model()->index(2, 0))));
+    QCOMPARE(editor->viewportPage(), 3);
+
+    QAction *find = nullptr;
+    for (auto *action : window.findChildren<QAction *>()) {
+        if (action->shortcut() == QKeySequence::Find) {
+            find = action;
+            break;
+        }
+    }
+    QVERIFY(find);
+    find->trigger();
+    QCOMPARE(navTabs->currentIndex(), 2);
+    query->setText(u"searchable"_s);
+    QTRY_COMPARE(results->model()->rowCount(), 1);
+    QCOMPARE(results->model()->index(0, 0).data().toString(), u"第 3 页  A searchable phrase"_s);
+    QTest::keyClick(query, Qt::Key_Return);
+    QCOMPARE(editor->selectedText(), u"searchable"_s);
+
+    QTest::mouseClick(rulerCheck, Qt::LeftButton);
+    auto *horizontal = window.findChild<QWidget *>(u"horizontalDocumentRuler"_s);
+    auto *status = window.findChild<QWidget *>(u"documentStatusBar"_s);
+    QVERIFY(horizontal && horizontal->isVisible() && status && status->isVisible());
+    focus->trigger();
+    QVERIFY(exitFocus->isVisible() && !nav->isVisible() && !horizontal->isVisible());
+    QVERIFY(!ribbon->isVisible() && !status->isVisible());
+    QTest::keyClick(editor, Qt::Key_Escape);
+    QVERIFY(ribbon->isVisible() && status->isVisible() && nav->isVisible() && horizontal->isVisible());
+
+    fitPage->trigger();
+    QCOMPARE(editor->zoomMode(), PagedEditor::ZoomMode::Page);
+    QVERIFY(fitPage->isChecked() && !actual->isChecked());
+    QTRY_VERIFY(editor->viewPage(3).paper.height() <= editor->viewport()->height() - 47);
+    fitWidth->trigger();
+    QCOMPARE(editor->zoomMode(), PagedEditor::ZoomMode::Width);
+    QVERIFY(fitWidth->isChecked() && !fitPage->isChecked());
+    const int initialZoom = editor->zoom();
+    window.resize(980, 800);
+    QTRY_VERIFY(editor->zoom() < initialZoom);
+    QTRY_VERIFY(editor->viewPage(3).paper.width() <= editor->viewport()->width() - 47);
+    editor->setZoom(editor->zoom());
+    QVERIFY(!fitWidth->isChecked());
+    actual->trigger();
+    QCOMPARE(editor->zoom(), 100);
+    QVERIFY(actual->isChecked());
+    QVERIFY(!editor->document().isModified());
+}
+
+void WordRegressionTests::dragsRulerAndTogglesViewGrid()
+{
+    MainWindow window;
+    window.resize(1060, 790);
+    window.show();
+    auto *editor = window.findChild<PagedEditor *>();
+    auto *tabs = window.findChild<QTabBar *>(u"ribbonTabs"_s);
+    auto *rulerCheck = window.findChild<QCheckBox *>(u"viewRulerCheckBox"_s);
+    auto *gridCheck = window.findChild<QCheckBox *>(u"viewGridCheckBox"_s);
+    auto *horizontal = window.findChild<QWidget *>(u"horizontalDocumentRuler"_s);
+    auto *vertical = window.findChild<QWidget *>(u"verticalDocumentRuler"_s);
+    QVERIFY(editor && tabs && rulerCheck && gridCheck && horizontal && vertical);
+    editor->setZoom(100);
+    QTest::keyClicks(editor, "Paragraph");
+    editor->document().setModified(false);
+    tabs->setCurrentIndex(4);
+    QTest::mouseClick(rulerCheck, Qt::LeftButton);
+    QVERIFY(horizontal->isVisible() && vertical->isVisible());
+    const auto view = editor->viewPage(1);
+    const QPoint gridPoint = (view.body.topLeft() + QPointF(24, 24) * editor->viewScale()).toPoint();
+    const auto before = editor->viewport()->grab().toImage();
+    QTest::mouseClick(gridCheck, Qt::LeftButton);
+    QVERIFY(gridCheck->isChecked());
+    const auto after = editor->viewport()->grab().toImage();
+    const qreal dpi = before.devicePixelRatio();
+    const auto comparison = QRect((gridPoint - QPoint(8, 8)) * dpi, QSize(16, 16) * dpi);
+    QVERIFY(before.copy(comparison) != after.copy(comparison));
+    QVERIFY(!editor->document().isModified());
+
+    const QPoint from(qRound(view.body.left()), 14);
+    const QPoint to = from + QPoint(qRound(38 * editor->viewScale()), 0);
+    QTest::mousePress(horizontal, Qt::LeftButton, Qt::NoModifier, from);
+    QMouseEvent move(QEvent::MouseMove, to, horizontal->mapToGlobal(to), Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(horizontal, &move);
+    QTest::mouseRelease(horizontal, Qt::LeftButton, Qt::NoModifier, to);
+    QVERIFY(qAbs(editor->paragraphFormat().textIndent() - 96 / 2.54) < 0.2);
+    QCOMPARE(editor->paragraphFormat().leftMargin(), 0.0);
+    editor->undo();
+    QCOMPARE(editor->paragraphFormat().textIndent(), 0.0);
+    QCOMPARE(editor->document().toPlainText(), u"Paragraph"_s);
+}
+
 void WordRegressionTests::statusBarFollowsViewport()
 {
     MainWindow window;
@@ -3588,7 +5428,7 @@ void WordRegressionTests::statusBarFollowsViewport()
     tail.movePosition(QTextCursor::End);
     auto drawing = std::make_shared<Drawing>();
     drawing->size = QSizeF(100, 36);
-    drawing->shape.emplace().text = ShapeText{u"框 内"_s};
+    drawing->shape.emplace().text.emplace().setPlainText(u"框 内"_s);
     PictureObject::insert(tail, drawing, {});
     QTRY_COMPARE(characters->text(), u"17 个字符"_s);
 
@@ -4105,6 +5945,23 @@ void WordRegressionTests::webSamples()
             editor.undo();
             QCOMPARE(editor.pageCount(), 3);
             QCOMPARE(footer(), original);
+        } else if (name == u"toc-demo.docx") {
+            DocxFile editable;
+            QVERIFY2(editable.open(input, error), qPrintable(error));
+            PagedEditor editor;
+            editor.load(editable);
+            QVERIFY(editor.hasReferenceGroup(Reference::Group::Contents));
+            QCOMPARE(editor.referenceTargets().size(), 7);
+            QVERIFY(editor.insertContents());
+            QCOMPARE(editor.document().firstBlock().next().text(), u"第一章 总则\t2"_s);
+        } else if (name == u"review-demo.docx" || name == u"review-track-demo.docx" || name == u"review-notes-demo.docx") {
+            PagedEditor editor;
+            editor.load(file);
+            QVERIFY(editor.hasTextRevisions());
+            editor.navigateRevision(1);
+            QVERIFY(editor.canResolveRevision() && !editor.selectedText().isEmpty());
+            if (name != u"review-track-demo.docx")
+                QVERIFY(!editor.reviewComments().isEmpty());
         } else if (name == u"shape-demo.docx") {
             int shapes = 0;
             QStringList textBoxes;
@@ -4115,7 +5972,7 @@ void WordRegressionTests::webSamples()
                             continue;
                         ++shapes;
                         if (const auto &box = run.picture->shape->text)
-                            textBoxes.append(box->text);
+                            textBoxes.append(box->plainText());
                     }
                 }
             }

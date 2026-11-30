@@ -6,6 +6,7 @@
 class DocxFile;
 class DocumentStatusBar;
 class FindBar;
+class NavigationPane;
 class PagedEditor;
 class Ribbon;
 class QComboBox;
@@ -23,10 +24,13 @@ public:
 
 protected:
     void closeEvent(QCloseEvent *event) override;
+    void keyPressEvent(QKeyEvent *event) override;
 
 private:
     PagedEditor *m_editor = nullptr;
     FindBar *m_findBar = nullptr;
+    NavigationPane *m_navigation = nullptr;
+    QAction *m_focusView = nullptr;
     Ribbon *m_ribbon = nullptr;
     std::unique_ptr<DocxFile> m_file;
     QString m_path;
@@ -44,11 +48,16 @@ private:
     QAction *m_subscript = nullptr;
     QAction *m_fontColor = nullptr;
     QAction *m_paragraphSettings = nullptr;
+    QMenu *m_cover = nullptr;
+    QAction *m_blankPage = nullptr;
     QAction *m_pageBreak = nullptr;
+    QMenu *m_link = nullptr;
+    QAction *m_removeLink = nullptr;
+    QAction *m_openLink = nullptr;
     QMenu *m_insertTable = nullptr;
     QAction *m_insertTableDialog = nullptr;
     QAction *m_insertPicture = nullptr;
-    QAction *m_insertTextBox = nullptr;
+    QMenu *m_insertTextBox = nullptr;
     QMenu *m_insertShape = nullptr;
     QList<QAction *> m_alignments;
     QList<QAction *> m_ribbonFormatting;
@@ -56,6 +65,7 @@ private:
     QComboBox *m_size = nullptr;
     DocumentStatusBar *m_documentStatus = nullptr;
 
+    void beginFind(bool replace);
     void newDocument();
     void chooseDocument();
     bool saveDocument(bool choosePath = false);

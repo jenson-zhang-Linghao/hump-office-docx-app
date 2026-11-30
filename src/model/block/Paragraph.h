@@ -10,6 +10,8 @@ struct ParagraphBorder
     QColor color;
     qreal width = 0;
     qreal offset = 0;
+
+    bool operator==(const ParagraphBorder &) const = default;
 };
 
 struct Paragraph
@@ -22,6 +24,8 @@ struct Paragraph
     std::optional<NumberingReference> numbering;
     int sourceIndex = -1;
     bool endsSection = false;
+
+    bool operator==(const Paragraph &) const = default;
 
     QString plainText() const
     {

@@ -1,9 +1,10 @@
 cmake_minimum_required(VERSION 3.21)
 project(HumpWord VERSION 0.1.0 LANGUAGES CXX)
 
-find_package(Qt6 6.5 REQUIRED COMPONENTS Concurrent Gui Widgets Xml)
+find_package(Qt6 6.5 REQUIRED COMPONENTS Concurrent Gui PrintSupport Widgets Xml)
 find_package(LibArchive QUIET)
 
+set(QT_I18N_SOURCE_LANGUAGE zh-Hans)
 qt_standard_project_setup()
 
 add_library(humpk_word_core STATIC
@@ -15,15 +16,21 @@ add_library(humpk_word_core STATIC
     src/layout/DocumentLayout.cpp
     src/layout/drawing/PictureGeometry.cpp
     src/layout/drawing/ShapeGeometry.cpp
+    src/layout/drawing/ShapeTextLayout.cpp
     src/layout/anchor/AnchorFlow.cpp
     src/layout/anchor/AnchorLayout.cpp
     src/layout/anchor/DocumentPictureLayout.cpp
     src/layout/page/PageBandLayout.cpp
     src/layout/page/PageParagraphLayout.cpp
     src/model/inline/WordStream.cpp
+    src/model/inline/DrawingImage.cpp
+    src/model/graphic/Shape.cpp
+    src/model/review/DocumentStatistics.cpp
+    src/model/reference/References.cpp
     src/layout/page/PagePainting.cpp
     src/layout/table/DocumentTableLayout.cpp
     src/layout/table/TableLayout.cpp
+    src/layout/table/TableResizeLayout.cpp
     src/layout/text/LayoutPositions.cpp
     src/layout/text/InlineTypography.cpp
     src/layout/text/ListLayout.cpp
@@ -34,8 +41,11 @@ add_library(humpk_word_core STATIC
     src/model/document/PageSection.cpp
     src/io/docx/DocxFile.cpp
     src/io/docx/DocxParagraph.cpp
+    src/io/docx/reference/DocxReferences.cpp
+    src/io/docx/DocxSourceIndex.cpp
     src/io/docx/DocxXml.cpp
     src/io/docx/drawing/DocxPicture.cpp
+    src/io/docx/drawing/PictureAppearanceXml.cpp
     src/io/docx/drawing/DocxShape.cpp
     src/io/docx/drawing/AnchorXml.cpp
     src/io/docx/table/TableReader.cpp
@@ -49,30 +59,52 @@ target_include_directories(humpk_word_core PUBLIC src)
 target_link_libraries(humpk_word_core PUBLIC Qt6::Gui PRIVATE Qt6::Xml)
 
 add_library(humpk_word_widgets STATIC
+    src/editor/Editor.cpp
     src/editor/PagedEditor.cpp
+    src/editor/view/EditorView.cpp
     src/editor/format/HomeFormatting.cpp
     src/editor/format/HomeSort.cpp
     src/editor/format/HyperlinkEditing.cpp
+    src/editor/review/CommentEditing.cpp
+    src/editor/review/RevisionEditing.cpp
+    src/editor/reference/ReferenceEditing.cpp
+    src/editor/reference/ReferenceLists.cpp
+    src/editor/page/PageInsertion.cpp
     src/editor/table/TableBorders.cpp
     src/editor/table/TableLayoutCommands.cpp
+    src/editor/table/TableResize.cpp
     src/editor/selection/EditorClipboard.cpp
     src/editor/selection/TextRegionEditing.cpp
     src/editor/drawing/PictureEditing.cpp
+    src/editor/drawing/PictureFormatting.cpp
+    src/editor/drawing/PictureArrangement.cpp
     src/editor/drawing/DrawingSelection.cpp
     src/editor/drawing/PictureHandles.cpp
     src/editor/drawing/PictureMove.cpp
     src/editor/drawing/ShapeEditing.cpp
+    src/editor/drawing/TextBoxEditing.cpp
+    src/editor/drawing/ShapeTextEditor.cpp
+    src/editor/drawing/ShapeDrawing.cpp
     src/ui/window/MainWindow.cpp
+    src/ui/print/DocumentPrinting.cpp
+    src/ui/print/PrintPreview.cpp
+    src/ui/view/DocumentRulers.cpp
+    src/ui/view/NavigationPane.cpp
+    src/ui/review/ReviewPane.cpp
+    src/ui/review/ReviewCommands.cpp
+    src/ui/reference/ReferenceCommands.cpp
     src/ui/contextmenu/ContextMenuAppearance.cpp
     src/ui/contextmenu/EditorContextMenu.cpp
     src/ui/statusbar/DocumentStatusBar.cpp
     src/ui/find/FindBar.cpp
     src/ui/drawing/PicturePositionDialog.cpp
     src/ui/drawing/PictureSizeDialog.cpp
+    src/ui/drawing/PictureMenus.cpp
     src/ui/drawing/ShapeMenus.cpp
     src/ui/drawing/SelectionPane.cpp
     src/ui/ribbon/FontFamilyNames.cpp
     src/ui/ribbon/HomeCommands.cpp
+    src/ui/ribbon/CoverMenu.cpp
     src/ui/ribbon/HomeListMenus.cpp
     src/ui/ribbon/Ribbon.cpp
     src/ui/ribbon/RibbonGallery.cpp
@@ -82,7 +114,7 @@ add_library(humpk_word_widgets STATIC
     src/ui/ribbon/TableGrid.cpp
     src/ui/ribbon/TableRibbon.cpp
 )
-target_link_libraries(humpk_word_widgets PUBLIC humpk_word_core Qt6::Widgets PRIVATE Qt6::Concurrent)
+target_link_libraries(humpk_word_widgets PUBLIC humpk_word_core Qt6::Widgets PRIVATE Qt6::Concurrent Qt6::PrintSupport)
 
 qt_add_executable(HumpWord WIN32 MACOSX_BUNDLE src/main.cpp)
 file(GLOB ribbon_icons CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/resources/ribbon/*.png")
@@ -98,6 +130,11 @@ set_target_properties(HumpWord PROPERTIES
     MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
     MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
 )
+if(APPLE)
+    set_target_properties(HumpWord PROPERTIES
+        MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/resources/macos/Info.plist.in"
+    )
+endif()
 
 if(LibArchive_FOUND)
     target_link_libraries(humpk_word_core PRIVATE LibArchive::LibArchive)
@@ -119,7 +156,7 @@ if(BUILD_TESTING)
     add_test(NAME document_layout_tests COMMAND document_layout_tests)
 
     qt_add_executable(word_regression_tests tests/WordRegressionTests.cpp)
-    target_link_libraries(word_regression_tests PRIVATE humpk_word_widgets Qt6::Test Qt6::Xml)
+    target_link_libraries(word_regression_tests PRIVATE humpk_word_widgets Qt6::PrintSupport Qt6::Test Qt6::Xml)
     add_test(NAME word_regression_tests COMMAND word_regression_tests)
     set_tests_properties(document_layout_tests word_regression_tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 endif()

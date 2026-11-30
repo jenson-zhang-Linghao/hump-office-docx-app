@@ -51,23 +51,33 @@ void PagedEditor::contextMenuEvent(QContextMenuEvent *event)
     const bool picture = selectedPicture() != nullptr;
     const auto target = tableEditTarget();
     const bool previewTable = m_cursor.blockFormat().hasProperty(DocumentBlock::TableIndex);
-    const bool selection = hasSelection();
-    const bool removable = canCut();
+    const bool textBox = isEditingTextBox();
+    const bool selection = textBox ? textBoxHasSelection() : hasSelection();
+    const bool removable = textBox ? selection : canCut();
     const auto *clipboard = QApplication::clipboard()->mimeData();
     command(menu, icon(u"cut"), u"剪切", removable, [this] { cut(); }, QKeySequence::Cut);
     command(menu, icon(u"copy"), u"复制", selection, [this] { copy(); }, QKeySequence::Copy);
-    command(menu, icon(u"paste"), u"粘贴", canPaste() && clipboard && (clipboard->hasText() || clipboard->hasImage()),
+    command(menu, icon(u"paste"), u"粘贴", canPaste() && clipboard && (clipboard->hasText() || (!textBox && clipboard->hasImage())),
             [this] { paste(); }, QKeySequence::Paste);
     if (picture || (!target.first && !previewTable)) {
-        command(menu, icon(Symbol::Delete), u"删除", removable, [this] { deleteText(QTextCursor::NextCharacter); },
-                QKeySequence(Qt::Key_Delete));
+        command(menu, icon(Symbol::Delete), u"删除", removable, [this] {
+            if (m_shapeTextEdit) {
+                m_shapeTextEdit->cursor().removeSelectedText();
+                commitShapeText();
+            } else {
+                deleteText(QTextCursor::NextCharacter);
+            }
+        }, QKeySequence(Qt::Key_Delete));
     }
-    menu.addSeparator();
-    if (picture) {
+    if (!textBox)
+        menu.addSeparator();
+    if (picture && !textBox) {
         addPictureActions(menu);
-    } else if (target.first) {
+    } else if (!textBox && target.first) {
         addTableContextActions(menu, *target.first, target.second);
-    } else if (!previewTable) {
+    } else if (textBox || !previewTable) {
+        if (textBox)
+            menu.addSeparator();
         addTextContextActions(menu);
     }
     if (!menu.actions().constLast()->isSeparator())
@@ -76,7 +86,8 @@ void PagedEditor::contextMenuEvent(QContextMenuEvent *event)
 
     QPoint at = event->globalPos();
     if (event->reason() == QContextMenuEvent::Keyboard) {
-        const auto rect = toViewport(m_layout.locateCursor(m_cursor.position()));
+        const auto rect = textBox ? shapeTextInputQuery(Qt::ImCursorRectangle).toRectF().translated(-viewport()->pos())
+                                  : toViewport(m_layout.locateCursor(m_cursor.position()));
         const auto caret = rect.bottomLeft().toPoint();
         at = viewport()->mapToGlobal(viewport()->rect().contains(caret) ? caret : viewport()->rect().center());
     }
@@ -146,6 +157,8 @@ void PagedEditor::addTextContextActions(QMenu &menu)
     }
     command(layout, icon(u"firstLine"), u"段落设置…", writable, [this] { emit paragraphSettingsRequested(); });
 
+    if (isEditingTextBox())
+        return;
     auto &lists = submenu(menu, icon(u"list"), u"编号", writable);
     const auto *list = numbering().level({paragraph.intProperty(DocumentBlock::NumberingId), depth});
     command(lists, icon(u"bullet"), u"项目符号", writable, [this] {
@@ -161,6 +174,7 @@ void PagedEditor::addTextContextActions(QMenu &menu)
 
     menu.addSeparator();
     command(menu, icon(u"link"), u"超链接…", !hyperlinkRange().isNull(), [this] { editHyperlink(); });
+    command(menu, icon(u"link"), u"打开链接", hasHyperlink(), [this] { followHyperlink(); });
     command(menu, icon(u"link"), u"取消超链接", !hyperlinkTarget().isEmpty(), [this] { clearHyperlink(); });
     menu.addSeparator();
     command(menu, icon(u"find"), u"查找", true, [this] { emit findRequested(false); }, QKeySequence::Find);

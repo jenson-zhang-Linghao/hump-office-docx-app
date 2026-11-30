@@ -97,7 +97,8 @@ void forCells(const QTextTable &table, QRect cells, Apply apply)
     }
 }
 
-void updateWidth(QTextTable &table, QTextTableFormat format, const QList<qreal> &widths, bool keepWidth = false)
+void updateWidth(QTextTable &table, QTextTableFormat format, const QList<qreal> &widths, bool keepWidth = false,
+                 qreal borderWidth = 0)
 {
     QList<QTextLength> constraints;
     for (const auto width : widths)
@@ -105,7 +106,7 @@ void updateWidth(QTextTable &table, QTextTableFormat format, const QList<qreal> 
     format.setColumnWidthConstraints(constraints);
     int edits = format.intProperty(TableMetricEdits) | TableMetrics::Columns;
     if (!keepWidth) {
-        format.setWidth(QTextLength(QTextLength::FixedLength, std::accumulate(widths.cbegin(), widths.cend(), 0.0)));
+        format.setWidth(QTextLength(QTextLength::FixedLength, std::accumulate(widths.cbegin(), widths.cend(), borderWidth)));
         edits |= TableMetrics::Width;
     }
     format.setProperty(TableMetricEdits, edits);
@@ -229,6 +230,46 @@ void PagedEditor::editTableFormatting(const std::function<void(QTextTable &, QRe
     transaction.beginEditBlock();
     apply(*table, cells);
     transaction.endEditBlock();
+    m_layout.invalidateTableGeometry();
+    cursorChanged(false);
+}
+
+void PagedEditor::commitTableResize(const TableResizeDrag &drag, const QList<qreal> &widths,
+                                    std::optional<qreal> indent)
+{
+    auto &table = *drag.table;
+    QTextCursor transaction(&m_document);
+    transaction.beginEditBlock();
+    if (drag.guide.edge == DocumentLayout::TableResizeEdge::Row) {
+        const int row = drag.guide.index;
+        auto rule = TableRowHeightRule::Minimum;
+        for (int column = 0; column < table.columns(); ++column) {
+            const auto cell = table.cellAt(row, column);
+            if (cell.row() == row && cell.format().intProperty(TableCellHeightRule) == int(TableRowHeightRule::Exact)) {
+                rule = TableRowHeightRule::Exact;
+                break;
+            }
+        }
+        changeRowHeights(table, row, 1, drag.guide.rowHeight + drag.delta, rule);
+    } else {
+        auto format = table.format();
+        int edits = format.intProperty(TableMetricEdits) | TableMetrics::Layout;
+        format.setProperty(TableAutoFitMode, false);
+        if (indent) {
+            format.setAlignment(Qt::AlignLeft);
+            format.setLeftMargin(*indent);
+            edits |= TableMetrics::Indent | TableMetrics::Alignment;
+        }
+        format.setProperty(TableMetricEdits, edits);
+        updateWidth(table, format, widths, false, drag.borderWidth);
+    }
+    transaction.endEditBlock();
+    if (m_cursor.currentTable() != &table) {
+        m_selection.clearFlow();
+        m_cursor = table.cellAt(drag.guide.edge == DocumentLayout::TableResizeEdge::Row ? drag.guide.index : 0,
+                                drag.guide.edge == DocumentLayout::TableResizeEdge::Column ? drag.guide.index : 0)
+            .firstCursorPosition();
+    }
     m_layout.invalidateTableGeometry();
     cursorChanged(false);
 }

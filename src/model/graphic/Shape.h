@@ -1,5 +1,7 @@
 #pragma once
 
+#include "model/block/Paragraph.h"
+
 #include <QColor>
 #include <QMarginsF>
 #include <QString>
@@ -19,14 +21,19 @@ inline constexpr std::array ShapePresetNames{
     u"chevron", u"plus", u"star5", u"wedgeRectCallout"
 };
 
+enum class TextBoxDirection { Horizontal, Vertical };
+
 struct ShapeText
 {
-    QString text;
+    QList<Paragraph> paragraphs{Paragraph{}};
     QMarginsF insets{9.6, 4.8, 9.6, 4.8}; // Logical pixels at 96 dpi.
     Qt::Alignment verticalAlignment = Qt::AlignTop;
     bool editable = true;
+    TextBoxDirection direction = TextBoxDirection::Horizontal;
 
     bool operator==(const ShapeText &) const = default;
+    QString plainText() const;
+    void setPlainText(const QString &text);
 };
 
 struct GraphicShape
@@ -36,6 +43,7 @@ struct GraphicShape
     QColor outline{0x1f, 0x4e, 0x79};
     qreal outlineWidth = 1.5;
     std::optional<ShapeText> text;
+    bool textBox = false;
 
     bool operator==(const GraphicShape &) const = default;
 };

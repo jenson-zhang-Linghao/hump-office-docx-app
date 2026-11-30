@@ -65,6 +65,11 @@ bool writeTableProperties(QDomDocument &xml, QDomElement table, const Table &mod
         setAttr(alignment, u"val", format.alignment().testFlag(Qt::AlignRight) ? u"right"_s
             : format.alignment().testFlag(Qt::AlignHCenter) ? u"center"_s : u"left"_s);
     }
+    if (edits & TableMetrics::Indent) {
+        auto indent = property(xml, properties, u"tblInd", TableOrder);
+        setAttr(indent, u"type", u"dxa"_s);
+        setAttr(indent, u"w", twips(format.leftMargin()));
+    }
     if (edits & TableMetrics::Layout) {
         auto layout = property(xml, properties, u"tblLayout", TableOrder);
         setAttr(layout, u"type", format.boolProperty(TableAutoFitMode) ? u"autofit"_s : u"fixed"_s);

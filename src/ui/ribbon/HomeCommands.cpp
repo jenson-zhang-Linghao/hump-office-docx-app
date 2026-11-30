@@ -317,21 +317,26 @@ HomeCommands createHomeCommands(QWidget &window, PagedEditor &editor)
     home.styles->addAction(u"清除格式"_s, home.clearFormat, &QAction::trigger);
     const auto sync = [home, &editor, copyFormat, pasteFormat] {
         const bool writable = editor.canFormat();
-        for (auto *action : {home.clearFormat, home.enclosed, home.toggleBullets, home.toggleNumbering, copyFormat, pasteFormat})
+        const bool body = writable && !editor.isEditingTextBox();
+        for (auto *action : {home.clearFormat, copyFormat, pasteFormat})
             action->setEnabled(writable);
+        for (auto *action : {home.enclosed, home.toggleBullets, home.toggleNumbering})
+            action->setEnabled(body);
         const auto listId = editor.paragraphFormat().intProperty(DocumentBlock::NumberingId);
         const auto level = editor.paragraphFormat().intProperty(DocumentBlock::NumberingLevel);
         const auto *current = editor.numbering().level({listId, level});
         home.toggleBullets->setChecked(current && current->format == u"bullet");
         home.toggleNumbering->setChecked(current && current->format != u"bullet" && current->format != u"none");
-        home.painter->setEnabled(writable || editor.formatPainterActive());
+        home.painter->setEnabled(body || editor.formatPainterActive());
         home.painter->setChecked(editor.formatPainterActive());
         const bool inTable = editor.hasTableTarget();
-        home.sort->setEnabled(writable && (editor.hasSelection() || inTable));
+        home.sort->setEnabled(body && (editor.hasSelection() || inTable));
         home.borders->menuAction()->setEnabled(inTable);
         for (auto *menu : {home.letterCase, home.highlight, home.fontPalette, home.textShading, home.paragraphShading,
-                           home.bullets, home.numbering, home.multilevel, home.asian, home.styles})
+                           home.styles})
             menu->menuAction()->setEnabled(writable);
+        for (auto *menu : {home.bullets, home.numbering, home.multilevel, home.asian})
+            menu->menuAction()->setEnabled(body);
         const auto style = editor.paragraphFormat().stringProperty(DocumentBlock::ParagraphStyle);
         for (auto *card : home.styleCards) {
             card->setEnabled(writable);

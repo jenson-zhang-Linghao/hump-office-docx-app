@@ -52,11 +52,26 @@ void DocumentLayout::setTables(const QList<Table> &tables)
     m_rebuildProjection = true;
 }
 
+void DocumentLayout::invalidateProjection()
+{
+    m_rebuildProjection = true;
+    m_pagesDirty = true;
+}
+
 void DocumentLayout::setShowEditingMarks(bool show)
 {
     if (m_showEditingMarks == show)
         return;
     m_showEditingMarks = show;
+    m_pagesDirty = true;
+    m_rebuildProjection = true;
+}
+
+void DocumentLayout::setShowComments(bool show)
+{
+    if (m_showComments == show)
+        return;
+    m_showComments = show;
     m_pagesDirty = true;
     m_rebuildProjection = true;
 }

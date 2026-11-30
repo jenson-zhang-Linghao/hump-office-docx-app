@@ -3,6 +3,7 @@
 
 #include <QAction>
 #include <QCheckBox>
+#include <QSignalBlocker>
 #include <QComboBox>
 #include <QFrame>
 #include <QHBoxLayout>
@@ -78,19 +79,6 @@ QToolButton *command(QBoxLayout *layout, QAction *action, QStringView artwork, B
 
 struct Tool { QStringView label; QStringView artwork; };
 
-QToolButton *unavailable(QBoxLayout *layout, Tool tool, Button kind = Button::Icon)
-{
-    auto *action = new QAction(tool.label.toString(), layout->parentWidget());
-    action->setEnabled(false);
-    return command(layout, action, tool.artwork, kind);
-}
-
-void unavailable(QBoxLayout *layout, std::initializer_list<Tool> tools, Button kind = Button::Icon)
-{
-    for (const auto tool : tools)
-        unavailable(layout, tool, kind);
-}
-
 QToolButton *dropdown(QBoxLayout *layout, QMenu *menu, Tool tool, Button kind = Button::Icon)
 {
     auto *action = new QAction(tool.label.toString(), layout->parentWidget());
@@ -140,17 +128,9 @@ QHBoxLayout *group(QHBoxLayout *page, const QString &name)
     auto *widget = new QWidget;
     widget->setObjectName(u"ribbonGroup"_s);
     widget->setAccessibleName(name);
-    auto *outer = new QVBoxLayout(widget);
-    outer->setContentsMargins(7, 0, 8, 0);
-    outer->setSpacing(1);
-    auto *tools = horizontal();
-    outer->addLayout(tools, 1);
+    auto *tools = horizontal(widget);
+    tools->setContentsMargins(7, 0, 8, 0);
     tools->setAlignment(Qt::AlignLeft | Qt::AlignTop);
-    auto *label = new QLabel(name, widget);
-    label->setObjectName(u"ribbonGroupLabel"_s);
-    label->setAlignment(Qt::AlignCenter);
-    label->setFixedHeight(15);
-    outer->addWidget(label);
     page->addWidget(widget);
     return tools;
 }
@@ -343,67 +323,87 @@ void tablePage(QHBoxLayout *layout, const Ribbon::Actions &actions)
 void insertPage(QHBoxLayout *layout, const Ribbon::Actions &a)
 {
     auto *pages = group(layout, u"页面"_s);
-    unavailable(pages, {{u"封面", u"coverPage"}, {u"空白页", u"blankPage"}}, Button::Large);
+    dropdown(pages, a.cover, {u"封面", u"coverPage"}, Button::Large);
+    command(pages, a.blankPage, u"blankPage", Button::Large);
     command(pages, a.pageBreak, u"pageBreak", Button::Large);
     dropdown(group(layout, u"表格"_s), a.insertTable, {u"表格", u"table"}, Button::Large);
     auto *illustrations = group(layout, u"插图"_s);
     command(illustrations, a.insertPicture, u"picture", Button::Large);
     dropdown(illustrations, a.insertShape, {u"形状", {}}, Button::Large);
-    unavailable(group(layout, u"链接"_s), {u"链接", u"link"}, Button::Large);
-    unavailable(group(layout, u"批注"_s), {u"批注", u"comment"}, Button::Large);
-    unavailable(group(layout, u"页眉和页脚"_s), {{u"页眉", u"header"}, {u"页脚", u"footer"}, {u"页码", u"pageNumber"}}, Button::Large);
-    command(group(layout, u"文本"_s), a.insertTextBox, u"textBox", Button::Large);
+    dropdown(group(layout, u"链接"_s), a.link, {u"链接", u"link"}, Button::Large);
+    dropdown(group(layout, u"批注"_s), a.comments, {u"批注", u"comment"}, Button::Large);
+    auto *bands = group(layout, u"页眉和页脚"_s);
+    command(bands, a.header, u"header", Button::Large);
+    command(bands, a.footer, u"footer", Button::Large);
+    dropdown(bands, a.pageNumber, {u"页码", u"pageNumber"}, Button::Large);
+    dropdown(group(layout, u"文本"_s), a.insertTextBox, {u"文本框", u"textBox"}, Button::Large);
 }
 
-void combo(QBoxLayout *layout, const QString &label, const QStringList &values)
-{
-    auto *select = new QComboBox;
-    select->addItems(values);
-    select->setAccessibleName(label);
-    select->setEnabled(false);
-    select->setFixedHeight(24);
-    layout->addWidget(select);
-}
-
-void referencesPage(QHBoxLayout *layout)
+void referencesPage(QHBoxLayout *layout, const ReferenceCommands &a)
 {
     auto *contents = group(layout, u"目录"_s);
-    unavailable(contents, {u"目录", u"wordCount"}, Button::Large);
+    command(contents, a.contents, u"wordCount", Button::Large);
     auto *contentsStack = stack(contents);
-    combo(contentsStack, u"目录级别"_s, {u"正文级"_s});
-    unavailable(contentsStack, {u"更新目录", u"wordCount"}, Button::Label);
+    a.outline->setFixedHeight(24);
+    contentsStack->addWidget(a.outline);
+    command(contentsStack, a.updateContents, u"wordCount", Button::Label);
 
     auto *notes = group(layout, u"脚注与尾注"_s);
-    unavailable(notes, {{u"插入脚注", u"pageNumber"}, {u"插入尾注", u"footer"}}, Button::Large);
-    unavailable(stack(notes), {{u"下一条脚注", u"nextReview"}, {u"显示备注", u"comment"}}, Button::Label);
+    command(notes, a.footnote, u"pageNumber", Button::Large);
+    command(notes, a.endnote, u"footer", Button::Large);
+    auto *noteStack = stack(notes);
+    command(noteStack, a.nextFootnote, u"nextReview", Button::Label);
+    command(noteStack, a.notes, u"comment", Button::Label);
 
     auto *citations = group(layout, u"引文与书目"_s);
-    unavailable(citations, {u"插入引文", u"newComment"}, Button::Large);
+    command(citations, a.citation, u"newComment", Button::Large);
     auto *citationStack = stack(citations);
-    combo(citationStack, u"引文样式"_s, {u"APA"_s, u"MLA"_s});
-    unavailable(citationStack, {u"插入书目", u"wordCount"}, Button::Label);
+    a.citationStyle->setFixedHeight(24);
+    citationStack->addWidget(a.citationStyle);
+    command(citationStack, a.bibliography, u"wordCount", Button::Label);
 
     auto *caption = group(layout, u"题注"_s);
-    unavailable(caption, {u"插入题注", u"picture"}, Button::Large);
-    unavailable(stack(caption), {{u"插入图表目录", u"table"}, {u"交叉引用", u"link"}}, Button::Label);
+    command(caption, a.caption, u"picture", Button::Large);
+    auto *captionStack = stack(caption);
+    command(captionStack, a.figures, u"table", Button::Label);
+    command(captionStack, a.crossReference, u"link", Button::Label);
 }
 
-void reviewPage(QHBoxLayout *layout)
+void reviewPage(QHBoxLayout *layout, const Ribbon::Actions &a)
 {
-    unavailable(group(layout, u"校对"_s), {u"字数统计", u"wordCount"}, Button::Large);
-    unavailable(group(layout, u"批注"_s), {{u"新建批注", u"newComment"}, {u"删除批注", u"deleteComment"},
-        {u"上一条批注", u"previousReview"}, {u"下一条批注", u"nextReview"}, {u"显示批注", u"comment"}}, Button::Large);
-    unavailable(group(layout, u"修订"_s), {{u"修订", u"trackRevisions"}, {u"上一条修订", u"previousReview"},
-        {u"下一条修订", u"nextReview"}, {u"接受修订", u"acceptReview"}, {u"拒绝修订", u"rejectReview"}}, Button::Large);
+    const auto &review = a.review;
+    command(group(layout, u"校对"_s), review.wordCount, u"wordCount", Button::Large);
+    auto *comments = group(layout, u"批注"_s);
+    command(comments, review.newComment, u"newComment", Button::Large);
+    command(comments, review.deleteComment, u"deleteComment", Button::Large);
+    command(comments, review.previousComment, u"previousReview", Button::Large);
+    command(comments, review.nextComment, u"nextReview", Button::Large);
+    command(comments, review.showComments, u"comment", Button::Large);
+    auto *revisions = group(layout, u"修订"_s);
+    command(revisions, review.track, u"trackRevisions", Button::Large);
+    command(revisions, review.previousRevision, u"previousReview", Button::Large);
+    command(revisions, review.nextRevision, u"nextReview", Button::Large);
+    command(revisions, review.accept, u"acceptReview", Button::Large);
+    command(revisions, review.reject, u"rejectReview", Button::Large);
 }
 
 void viewPage(QHBoxLayout *layout, const Ribbon::Actions &a)
 {
-    unavailable(group(layout, u"视图"_s), {{u"大纲", u"wordCount"}, {u"专注", u"selectionPane"}}, Button::Large);
+    auto *view = group(layout, u"视图"_s);
+    command(view, a.headings, u"wordCount", Button::Large);
+    command(view, a.focusView, u"selectionPane", Button::Large);
     auto *display = stack(group(layout, u"显示"_s));
-    for (const auto label : {u"标尺", u"网格线", u"导航窗格"}) {
-        auto *check = new QCheckBox(QString(label));
-        check->setEnabled(false);
+    for (auto *action : {a.ruler, a.pageGrid, a.navigation}) {
+        auto *check = new QCheckBox(action->text());
+        check->setObjectName(action->objectName() + u"CheckBox");
+        const auto sync = [action, check] {
+            const QSignalBlocker blocker(check);
+            check->setChecked(action->isChecked());
+            check->setEnabled(action->isEnabled());
+        };
+        QObject::connect(check, &QCheckBox::clicked, action, &QAction::trigger);
+        QObject::connect(action, &QAction::changed, check, sync);
+        sync();
         display->addWidget(check);
     }
     auto *zoom = group(layout, u"缩放"_s);
@@ -457,7 +457,7 @@ Ribbon::Ribbon(const Actions &actions, QComboBox *fonts, QComboBox *size, QWidge
     command(title, actions.open, u"fileOpen", Button::Quick);
     command(title, actions.save, u"fileSave", Button::Quick);
     divider(title);
-    unavailable(title, {u"打印", u"print"}, Button::Quick);
+    command(title, actions.print, u"print", Button::Quick);
     title->addSpacing(12);
     m_caption->setObjectName(u"ribbonCaption"_s);
     m_caption->setFixedWidth(120);
@@ -466,15 +466,15 @@ Ribbon::Ribbon(const Actions &actions, QComboBox *fonts, QComboBox *size, QWidge
 
     auto *pages = new QStackedWidget;
     pages->setObjectName(u"ribbonPages"_s);
-    pages->setFixedHeight(89);
+    pages->setFixedHeight(73);
     const QList<QHBoxLayout *> panels{
         page(tabs, pages, u"开始"_s), page(tabs, pages, u"插入"_s),
         page(tabs, pages, u"引用"_s), page(tabs, pages, u"审阅"_s), page(tabs, pages, u"视图"_s)
     };
     homePage(panels.at(0), actions, fonts, size);
     insertPage(panels.at(1), actions);
-    referencesPage(panels.at(2));
-    reviewPage(panels.at(3));
+    referencesPage(panels.at(2), actions.references);
+    reviewPage(panels.at(3), actions);
     viewPage(panels.at(4), actions);
     for (auto *panel : panels)
         panel->addStretch();
@@ -483,17 +483,61 @@ Ribbon::Ribbon(const Actions &actions, QComboBox *fonts, QComboBox *size, QWidge
     tabs->setTabVisible(m_tableTab, false);
     m_pictureTab = tabs->count();
     auto *pictureTools = page(tabs, pages, u"图片工具"_s);
-    dropdown(group(pictureTools, u"排列"_s), actions.pictureRotation, {u"旋转", u"alignObjects"}, Button::Large);
-    command(group(pictureTools, u"选择"_s), actions.selectionPane, u"selectionPane", Button::Large);
-    m_pictureSize = command(group(pictureTools, u"大小"_s), actions.pictureSize, u"picture", Button::Large);
+    const auto &picture = actions.picture;
+    auto *adjustment = group(pictureTools, u"调整"_s);
+    m_rasterTools.append(adjustment->parentWidget());
+    dropdown(adjustment, picture.correction, {u"更正", {}}, Button::Large);
+    dropdown(adjustment, picture.color, {u"颜色", {}}, Button::Large);
+    dropdown(adjustment, picture.transparency, {u"透明度", {}}, Button::Large);
+    dropdown(adjustment, picture.more, {u"更多", {}}, Button::Large);
+
+    auto *styles = group(pictureTools, u"图片样式"_s);
+    m_rasterTools.append(styles->parentWidget());
+    for (auto *action : picture.styles) {
+        auto *swatch = command(styles, action, {}, Button::Icon);
+        swatch->setObjectName(u"ribbonPictureStyle"_s);
+        swatch->setFixedSize(43, 52);
+        swatch->setIconSize(QSize(40, 32));
+    }
+    auto *styleMenus = stack(styles);
+    dropdown(styleMenus, picture.border, {u"边框", {}}, Button::Label);
+    dropdown(styleMenus, picture.effects, {u"效果", {}}, Button::Label);
+
     auto *shapeTools = group(pictureTools, u"形状样式"_s);
     m_shapeTools = shapeTools->parentWidget();
-    m_shapeFill = dropdown(shapeTools, actions.shapeFill, {u"形状填充", u"paraShading"}, Button::Large);
-    dropdown(shapeTools, actions.shapeOutline, {u"形状轮廓", u"border"}, Button::Large);
+    auto *presets = stack(shapeTools);
+    m_shapePreset = dropdown(presets, actions.shape.preset, {u"更改形状", {}}, Button::Label);
+    dropdown(presets, actions.shape.styles, {u"形状样式", {}}, Button::Label);
+    auto *paint = stack(shapeTools);
+    m_shapeFill = dropdown(paint, actions.shape.fill, {u"形状填充", {}}, Button::Label);
+    dropdown(paint, actions.shape.outline, {u"形状轮廓", {}}, Button::Label);
+
+    auto *textTools = group(pictureTools, u"文本"_s);
+    m_shapeTextTools = textTools->parentWidget();
+    command(textTools, actions.shape.text, u"textBox", Button::Large);
+    auto *textLayout = stack(textTools);
+    dropdown(textLayout, actions.shape.direction, {u"文字方向", {}}, Button::Label);
+    dropdown(textLayout, actions.shape.alignment, {u"对齐文本", {}}, Button::Label);
     m_shapeTools->hide();
+    m_shapeTextTools->hide();
+
+    auto *arrangement = group(pictureTools, u"排列"_s);
+    dropdown(arrangement, picture.position, {u"位置", {}}, Button::Large);
+    dropdown(arrangement, picture.wrap, {u"环绕文字", {}}, Button::Large);
+    dropdown(arrangement, picture.arrange, {u"排列", {}}, Button::Large);
+    command(arrangement, actions.selectionPane, u"selectionPane", Button::Large);
+
+    auto *sizeTools = group(pictureTools, u"大小"_s);
+    m_rasterTools.append(dropdown(sizeTools, picture.crop, {u"裁剪", {}}, Button::Large));
+    sizeTools->addWidget(PictureMenus::sizeFields(*actions.editor));
+    m_pictureSize = command(sizeTools, actions.pictureSize, u"picture", Button::Large);
     pictureTools->addStretch();
     tabs->setTabVisible(m_pictureTab, false);
     connect(tabs, &QTabBar::currentChanged, pages, &QStackedWidget::setCurrentIndex);
+    connect(tabs, &QTabBar::currentChanged, this, [refresh = actions.references.refresh](int index) {
+        if (index == 2)
+            refresh();
+    });
     outer->addWidget(pages);
 
     setStyleSheet(uR"(
@@ -508,7 +552,6 @@ Ribbon::Ribbon(const Actions &actions, QComboBox *fonts, QComboBox *size, QWidge
         #ribbonPages { border-bottom: 1px solid #c6c6c6; }
         #ribbonPanel, #ribbonScroll { background: #f3f3f3; }
         #ribbonGroup { border-right: 1px solid #d4d4d4; }
-        #ribbonGroupLabel { color: #666666; font-size: 10px; }
         #ribbon QToolButton { background: transparent; border: 1px solid transparent; color: #222222; padding: 0 3px; }
         #ribbon QToolButton[ribbonLarge="true"] { font-size: 11px; padding: 2px 3px; }
         #ribbon QToolButton[ribbonDrop="true"] { padding-right: 9px; }
@@ -522,6 +565,12 @@ Ribbon::Ribbon(const Actions &actions, QComboBox *fonts, QComboBox *size, QWidge
         #ribbonTitleBar QToolButton:hover { border-color: transparent; background: #426ca8; }
         #ribbonTitleBar QToolButton:pressed { background: #224982; }
         #ribbon #ribbonStyleCard, #ribbon #ribbonStyleMore { border: 1px solid #c9cfd6; border-radius: 4px; background: #ffffff; font-size: 11px; }
+        #ribbon #ribbonPictureStyle {
+            border: 1px solid #c9cfd6; border-radius: 3px; background: #fff; padding: 0;
+        }
+        #ribbon #ribbonPictureStyle:hover, #ribbon #ribbonPictureStyle:checked {
+            background: #e2f1ff; border-color: #8bb6dc;
+        }
         #ribbon QComboBox { background: white; border: 1px solid #c6c6c6; color: #222222; padding-left: 5px; }
         #ribbon QComboBox:disabled { background: #f5f5f5; color: #868686; }
         #ribbon QToolButton[ribbonScrollArrow="true"] {
@@ -549,12 +598,16 @@ void Ribbon::showTableTools(bool visible, bool reveal)
         m_tabs->setCurrentIndex(m_tableTab);
 }
 
-void Ribbon::showPictureTools(bool visible, bool shape, bool line)
+void Ribbon::showPictureTools(bool visible, bool shape, bool line, bool textBox)
 {
+    for (auto *tool : m_rasterTools)
+        tool->setVisible(visible && !shape);
     m_shapeTools->setVisible(visible && shape);
+    m_shapeTextTools->setVisible(visible && shape && !line);
     m_shapeFill->setVisible(!line);
-    const auto title = shape ? u"形状工具"_s : u"图片工具"_s;
-    const auto size = shape ? u"形状大小"_s : u"图片大小"_s;
+    m_shapePreset->setVisible(!line);
+    const auto title = textBox ? u"文本框工具"_s : shape ? u"形状工具"_s : u"图片工具"_s;
+    const auto size = textBox ? u"文本框大小"_s : shape ? u"形状大小"_s : u"图片大小"_s;
     m_tabs->setTabText(m_pictureTab, title);
     m_pictureSize->defaultAction()->setText(size);
     m_pictureSize->setAccessibleName(size);

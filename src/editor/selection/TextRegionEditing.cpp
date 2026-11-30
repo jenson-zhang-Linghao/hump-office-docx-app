@@ -47,10 +47,8 @@ bool PagedEditor::openTextRegion(QPointF point)
     if (const int position = pictureAt(point, true); position >= 0) {
         const auto cursor = drawingCursor(position);
         const auto drawing = PictureObject::fromFormat(cursor.charFormat());
-        if (drawing && drawing->shape && drawing->shape->text) {
-            selectPicture(position);
-            cursorChanged(false);
-            editSelectedTextBox();
+        if (drawing && drawing->shape && drawing->shape->preset != ShapePreset::Line) {
+            startShapeTextEditing(position, point);
             return true;
         }
     }
@@ -60,56 +58,71 @@ bool PagedEditor::openTextRegion(QPointF point)
     auto band = m_layout.bandTextAt(page, (point - pageOrigin(page)) / scale());
     if (!band)
         return false;
+    return editExistingBand(std::move(*band));
+}
+
+bool PagedEditor::editExistingBand(DocumentLayout::BandText band)
+{
     QTextDocument editable;
-    const bool canEditBand = m_file->populateEditableBand(band->part, editable);
-    const auto name = band->header ? u"页眉"_s : u"页脚"_s;
-    if (editRegion(this, name, canEditBand ? editable : *band->document, canEditBand,
-                   [&] { return m_file->updateBand(band->part, editable); })) {
+    const bool canEditBand = m_file->populateEditableBand(band.part, editable);
+    const auto name = band.header ? u"页眉"_s : u"页脚"_s;
+    if (editRegion(this, name, canEditBand ? editable : *band.document, canEditBand,
+                   [&] { return m_file->updateBand(band.part, editable); })) {
         m_layout.setSections(m_file->sections());
         cursorChanged(false);
     }
     return true;
 }
 
-void PagedEditor::editSelectedTextBox()
+static HeaderFooterType bandType(const PageSection &section, int page)
 {
-    const auto drawing = selectedPicture();
-    if (!drawing || !drawing->shape || !drawing->shape->text)
+    if (section.differentFirst && page == 1)
+        return HeaderFooterType::First;
+    if (section.differentEven && page % 2 == 0)
+        return HeaderFooterType::Even;
+    return HeaderFooterType::Default;
+}
+
+void PagedEditor::editPageBand(bool header)
+{
+    finishComposition();
+    const int index = viewportPage() - 1;
+    const auto &pages = m_layout.pages();
+    if (!m_file || index < 0 || index >= pages.size() || !pages.at(index).hasBody())
         return;
-    QTextDocument text;
-    text.setPlainText(drawing->shape->text->text);
-    text.setModified(false);
-    if (!editRegion(this, u"文本框"_s, text, canCut() && drawing->shape->text->editable))
+    if (auto existing = m_layout.bandText(index, header)) {
+        editExistingBand(std::move(*existing));
         return;
-    const auto contents = text.toPlainText();
-    if (contents != drawing->shape->text->text) {
-        auto changed = std::make_shared<Drawing>(*drawing);
-        changed->shape->text->text = contents;
-        replaceSelectedPicture(changed);
+    }
+    const auto &page = pages.at(index);
+    const int section = page.section;
+    const auto type = bandType(m_file->sections().at(section), page.pageInSection);
+    QTextDocument content;
+    content.setDefaultFont(m_document.defaultFont());
+    content.setModified(false);
+    const auto title = header ? u"页眉"_s : u"页脚"_s;
+    if (editRegion(this, title, content, true, [&] {
+        const auto part = m_file->ensurePageBand(section, type, header);
+        return !part.isEmpty() && m_file->updateBand(part, content);
+    })) {
+        m_layout.setSections(m_file->sections());
+        cursorChanged(false);
     }
 }
 
-void PagedEditor::insertTextBox()
+void PagedEditor::insertPageNumber(bool header)
 {
     finishComposition();
-    if (!canPaste()) {
+    const int index = viewportPage() - 1;
+    const auto &pages = m_layout.pages();
+    if (!m_file || index < 0 || index >= pages.size() || !pages.at(index).hasBody())
+        return;
+    const auto &page = pages.at(index);
+    const auto type = bandType(m_file->sections().at(page.section), page.pageInSection);
+    if (m_file->insertPageNumber(page.section, type, header)) {
+        m_layout.setSections(m_file->sections());
+        cursorChanged(false);
+    } else {
         emit editBlocked();
-        return;
     }
-    QTextDocument text;
-    if (!editRegion(this, u"插入文本框"_s, text, true))
-        return;
-    if (hasSelection()) {
-        m_cursor.setPosition(m_selection.end());
-        m_selection.clearFlow();
-    }
-    Drawing drawing;
-    drawing.name = u"文本框"_s;
-    drawing.lockAspect = false;
-    drawing.size = QSizeF(240, 88);
-    drawing.shape.emplace();
-    drawing.shape->fill = Qt::white;
-    drawing.shape->text.emplace();
-    drawing.shape->text->text = text.toPlainText();
-    insertDrawing(std::move(drawing), true);
 }

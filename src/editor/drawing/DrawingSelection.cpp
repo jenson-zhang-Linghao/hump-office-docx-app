@@ -3,6 +3,7 @@
 
 #include <QScrollBar>
 #include <algorithm>
+#include <limits>
 
 QList<PagedEditor::DrawingEntry> PagedEditor::drawingEntries() const
 {
@@ -78,34 +79,59 @@ void PagedEditor::setDrawingHidden(int position, bool hidden)
     cursorChanged(false);
 }
 
-void PagedEditor::moveDrawingLayer(int position, int direction)
+void PagedEditor::moveDrawingLayer(int position, int direction, bool extreme)
 {
     finishComposition();
-    auto entries = drawingEntries();
-    const auto selection = std::ranges::find(entries, position, &DrawingEntry::position);
-    if (selection == entries.end() || !selection->drawing->anchor || !selection->editable)
+    if (direction != -1 && direction != 1)
         return;
-    const bool behind = selection->drawing->anchor->behind;
+    auto entries = drawingEntries();
+    const auto found = std::ranges::find(entries, position, &DrawingEntry::position);
+    if (found == entries.end() || !found->editable)
+        return;
+    auto selection = *found;
+    const bool inlinePicture = !selection.drawing->anchor;
+    if (inlinePicture && (m_selection.start() != position || selectedPicture() != selection.drawing))
+        return;
+    const bool behind = !inlinePicture && selection.drawing->anchor->behind;
     entries.removeIf([behind](const DrawingEntry &entry) {
         return !entry.drawing->anchor || entry.drawing->anchor->behind != behind;
     });
-    const auto found = std::ranges::find(entries, position, &DrawingEntry::position);
-    const auto index = found - entries.begin();
-    const auto neighbor = index + direction;
-    if (neighbor < 0 || neighbor >= entries.size() || !entries.at(neighbor).editable)
+    if (inlinePicture) {
+        auto drawing = std::make_shared<Picture>(*selection.drawing);
+        drawing->anchor = pictureAnchorForSelection(*drawing);
+        if (drawing->shape && drawing->shape->text)
+            drawing->anchor->wrap = PictureWrap::None;
+        if (!entries.isEmpty()) {
+            const auto front = entries.first().drawing->anchor->zOrder;
+            drawing->anchor->zOrder = front < std::numeric_limits<quint32>::max() ? front + 1 : front;
+        }
+        selection.drawing = drawing;
+        entries.prepend(selection);
+    }
+    const auto index = std::ranges::find(entries, position, &DrawingEntry::position) - entries.begin();
+    const auto target = extreme ? (direction < 0 ? 0 : entries.size() - 1)
+        : qBound<qsizetype>(0, index + direction, entries.size() - 1);
+    if (target == index && !inlinePicture)
         return;
-    std::swap(entries[index], entries[neighbor]);
 
-    const bool canSwap = entries.at(index).drawing->anchor->zOrder != entries.at(neighbor).drawing->anchor->zOrder;
+    QList<quint32> order;
+    for (const auto &entry : entries)
+        order.append(entry.drawing->anchor->zOrder);
+    const bool hasTies = std::ranges::adjacent_find(order) != order.end();
+    const auto first = hasTies ? 0 : qMin(index, target);
+    const auto last = hasTies ? entries.size() - 1 : qMax(index, target);
+    for (auto i = first; i <= last; ++i) {
+        if (!entries.at(i).editable)
+            return;
+    }
+    if (index != target)
+        entries.move(index, target);
     auto edit = m_cursor;
     edit.beginEditBlock();
-    for (qsizetype i = 0; i < entries.size(); ++i) {
+    for (auto i = first; i <= last; ++i) {
         const auto &entry = entries.at(i);
-        if (!entry.editable || (canSwap && i != index && i != neighbor))
-            continue;
-        const auto zOrder = canSwap ? entries.at(i == index ? neighbor : index).drawing->anchor->zOrder
-                                    : quint32(entries.size() - i);
-        if (zOrder == entry.drawing->anchor->zOrder)
+        const auto zOrder = hasTies ? quint32(entries.size() - i) : order.at(i);
+        if (zOrder == entry.drawing->anchor->zOrder && !(inlinePicture && entry.position == position))
             continue;
         auto cursor = drawingCursor(entry.position);
         auto changed = std::make_shared<Drawing>(*entry.drawing);

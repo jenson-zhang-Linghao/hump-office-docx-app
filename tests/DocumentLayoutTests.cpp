@@ -1,4 +1,5 @@
 #include "layout/DocumentLayout.h"
+#include "layout/drawing/ShapeGeometry.h"
 #include "editor/qt/DocumentBlock.h"
 #include "editor/qt/PictureObject.h"
 #include "model/table/CellBorders.h"
@@ -31,6 +32,8 @@ private slots:
     void pageParagraphKeepsPaintingAndHitTestingInSync();
     void pagedLinesMatchProjectedText();
     void wordStreamLinksAcrossFormats();
+    void fitsTextWithinShapeContours();
+    void paintsStyledShapeRunsInBothDirections();
 };
 
 void DocumentLayoutTests::incrementalProjectionMatchesFreshLayout()
@@ -793,6 +796,98 @@ void DocumentLayoutTests::drawsTableBordersWithinBodyAtPageBreak()
         QCOMPARE(continuation.pixelColor(74, y), QColor(Qt::white));
     QVERIFY(hasRed(continuation, 74, top));
     QCOMPARE(continuation.pixelColor(190, top), QColor(Qt::white));
+}
+
+void DocumentLayoutTests::fitsTextWithinShapeContours()
+{
+    const QRectF frame(10, 10, 240, 160);
+    ShapeText text;
+    text.insets = {};
+    text.setPlainText(u"123"_s);
+    for (const auto direction : {TextBoxDirection::Horizontal, TextBoxDirection::Vertical}) {
+        text.direction = direction;
+        for (std::size_t i = 0; i < ShapePresetNames.size(); ++i) {
+            const auto preset = ShapePreset(i);
+            const auto region = ShapeGeometry::textRect(preset, frame, text);
+            if (preset == ShapePreset::Line) {
+                QVERIFY(region.isEmpty());
+                continue;
+            }
+            QVERIFY(!region.isEmpty());
+            const auto contour = ShapeGeometry::path(preset, frame);
+            QVERIFY2(contour.contains(region.adjusted(0.1, 0.1, -0.1, -0.1)),
+                     qPrintable(QString(ShapePresetNames.at(i))));
+            const ShapeTextLayout layout(preset, text, frame, ShapeTextLayout::font());
+            const auto caret = layout.caretRect(0);
+            QVERIFY(region.contains(caret));
+            QCOMPARE(layout.positionAt(caret.center()), 0);
+        }
+    }
+
+    QCOMPARE(ShapeGeometry::textRect(ShapePreset::Rectangle, frame, text), frame);
+    QVERIFY(ShapeGeometry::textRect(ShapePreset::Triangle, frame, text).top() >= frame.center().y());
+    QVERIFY(ShapeGeometry::textRect(ShapePreset::RightArrow, frame, text).right() < frame.right());
+    QVERIFY(ShapeGeometry::textRect(ShapePreset::LeftArrow, frame, text).left() > frame.left());
+    QVERIFY(ShapeGeometry::textRect(ShapePreset::Callout, frame, text).bottom() < frame.bottom());
+
+    text.direction = TextBoxDirection::Horizontal;
+    text.insets = {7, 4, 8, 5};
+    GraphicShape shape;
+    shape.preset = ShapePreset::Diamond;
+    shape.fill = {};
+    shape.outline = {};
+    shape.text = text;
+    QImage image(260, 180, QImage::Format_RGB32);
+    image.fill(Qt::white);
+    {
+        QPainter painter(&image);
+        ShapeGeometry::paint(painter, frame, shape);
+    }
+    const auto region = ShapeGeometry::textRect(ShapePreset::Diamond, frame, text);
+    int textPixels = 0;
+    for (int y = 0; y < image.height(); ++y) {
+        for (int x = 0; x < image.width(); ++x) {
+            if (image.pixelColor(x, y) == Qt::white)
+                continue;
+            QVERIFY(region.contains(QPointF(x + 0.5, y + 0.5)));
+            ++textPixels;
+        }
+    }
+    QVERIFY(textPixels > 30);
+}
+
+void DocumentLayoutTests::paintsStyledShapeRunsInBothDirections()
+{
+    GraphicShape shape;
+    shape.fill = {};
+    shape.outline = {};
+    auto &text = shape.text.emplace();
+    auto &paragraph = text.paragraphs.first();
+    QTextCharFormat red, blue;
+    red.setFontPointSize(24);
+    red.setForeground(Qt::red);
+    blue.setFontPointSize(12);
+    blue.setForeground(Qt::blue);
+    paragraph.runs = {{u"AA"_s, red}, {u"BB"_s, blue}};
+    for (const auto direction : {TextBoxDirection::Horizontal, TextBoxDirection::Vertical}) {
+        text.direction = direction;
+        QImage image(245, 195, QImage::Format_RGB32);
+        image.fill(Qt::white);
+        {
+            QPainter painter(&image);
+            ShapeGeometry::paint(painter, QRectF(10, 10, 225, 175), shape);
+        }
+        int reds = 0, blues = 0;
+        for (int y = 0; y < image.height(); ++y) {
+            for (int x = 0; x < image.width(); ++x) {
+                const auto pixel = image.pixel(x, y);
+                reds += qRed(pixel) > 200 && qGreen(pixel) < 80 && qBlue(pixel) < 80;
+                blues += qBlue(pixel) > 200 && qGreen(pixel) < 80 && qRed(pixel) < 80;
+            }
+        }
+        QVERIFY(blues > 20);
+        QVERIFY(reds > 2 * blues);
+    }
 }
 
 QTEST_MAIN(DocumentLayoutTests)

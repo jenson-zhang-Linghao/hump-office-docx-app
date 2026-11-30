@@ -5,11 +5,16 @@
 #include "editor/PagedEditor.h"
 #include "editor/table/TableEditor.h"
 #include "ui/ribbon/Ribbon.h"
+#include "ui/print/PrintPreview.h"
+#include "ui/review/ReviewPane.h"
+#include "ui/ribbon/CoverMenu.h"
 #include "ui/ribbon/TypographyMenus.h"
 #include "ui/drawing/ShapeMenus.h"
 #include "ui/drawing/SelectionPane.h"
 #include "ui/ribbon/TableGrid.h"
 #include "ui/statusbar/DocumentStatusBar.h"
+#include "ui/view/DocumentRulers.h"
+#include "ui/view/NavigationPane.h"
 
 #include <QActionGroup>
 #include <QCheckBox>
@@ -25,8 +30,8 @@
 #include <QLineEdit>
 #include <QFormLayout>
 #include <QHBoxLayout>
-#include <QImageReader>
 #include <QInputDialog>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QMenu>
 #include <QMenuBar>
@@ -34,6 +39,7 @@
 #include <QPushButton>
 #include <QSignalBlocker>
 #include <QSpinBox>
+#include <QSplitter>
 #include <QStatusBar>
 #include <QVBoxLayout>
 #include <QWidgetAction>
@@ -81,6 +87,12 @@ MainWindow::MainWindow() : m_editor(new PagedEditor(this)), m_file(std::make_uni
     auto *save = file->addAction(u"保存"_s, QKeySequence::Save, this, [this] { saveDocument(); });
     file->addAction(u"另存为…"_s, QKeySequence::SaveAs, this, [this] { saveDocument(true); });
     file->addSeparator();
+    auto *print = file->addAction(u"打印…"_s, QKeySequence::Print, this, [this] {
+        const auto title = m_path.isEmpty() ? u"未命名文档"_s : QFileInfo(m_path).completeBaseName();
+        showPrintPreview(*m_editor, title, this);
+    });
+    print->setObjectName(u"printDocument"_s);
+    file->addSeparator();
     file->addAction(u"关闭窗口"_s, QKeySequence::Close, this, &MainWindow::close);
 
     auto *edit = menuBar()->addMenu(u"编辑"_s);
@@ -96,20 +108,39 @@ MainWindow::MainWindow() : m_editor(new PagedEditor(this)), m_file(std::make_uni
     m_paste = edit->addAction(u"粘贴"_s, QKeySequence::Paste, m_editor, &PagedEditor::paste);
     edit->addAction(u"全选"_s, QKeySequence::SelectAll, m_editor, &PagedEditor::selectAll);
     edit->addSeparator();
-    auto *find = edit->addAction(u"查找…"_s, QKeySequence::Find, this, [this] { m_findBar->begin(false); });
+    auto *find = edit->addAction(u"查找…"_s, QKeySequence::Find, this, [this] { beginFind(false); });
 #ifdef Q_OS_MACOS
     const QKeySequence replaceShortcut(u"Ctrl+Alt+F"_s);
 #else
     const QKeySequence replaceShortcut(QKeySequence::Replace);
 #endif
-    auto *replace = edit->addAction(u"替换…"_s, replaceShortcut, this, [this] { m_findBar->begin(true); });
+    auto *replace = edit->addAction(u"替换…"_s, replaceShortcut, this, [this] { beginFind(true); });
     edit->addAction(selectionPaneAction);
 
     auto *insert = menuBar()->addMenu(u"插入"_s);
+    auto *cover = insert->addMenu(u"封面"_s);
+    populateCoverMenu(*cover, *m_editor, false);
+    m_cover = new QMenu(u"封面"_s, this);
+    populateCoverMenu(*m_cover, *m_editor, true);
+    connect(m_cover->menuAction(), &QAction::changed, cover, [this, cover] { cover->setEnabled(m_cover->isEnabled()); });
+    m_blankPage = insert->addAction(u"空白页"_s, m_editor, &PagedEditor::insertBlankPage);
     m_pageBreak = insert->addAction(u"分页符"_s, QKeySequence(u"Ctrl+Return"_s), m_editor, &PagedEditor::insertPageBreak);
     m_insertTableDialog = insert->addAction(u"插入表格…"_s, this, &MainWindow::showInsertTableDialog);
     m_insertPicture = insert->addAction(u"图片"_s, this, &MainWindow::showInsertPictureDialog);
-    m_insertTextBox = insert->addAction(u"文本框"_s, m_editor, &PagedEditor::insertTextBox);
+    m_link = insert->addMenu(u"链接"_s);
+    m_link->addAction(u"设置链接…"_s, m_editor, &PagedEditor::editHyperlink);
+    m_openLink = m_link->addAction(u"打开链接"_s, m_editor, &PagedEditor::followHyperlink);
+    m_removeLink = m_link->addAction(u"取消链接"_s, m_editor, &PagedEditor::clearHyperlink);
+    auto *comments = insert->addMenu(u"批注"_s);
+    auto *commentPane = new ReviewPane(*m_editor, this);
+    auto *newComment = comments->addAction(u"新建批注"_s, commentPane, &ReviewPane::beginDraft);
+    auto *header = insert->addAction(u"页眉"_s, m_editor, [this] { m_editor->editPageBand(true); });
+    auto *footer = insert->addAction(u"页脚"_s, m_editor, [this] { m_editor->editPageBand(false); });
+    auto *pageNumber = insert->addMenu(u"页码"_s);
+    pageNumber->addAction(u"页首居中"_s, m_editor, [this] { m_editor->insertPageNumber(true); });
+    pageNumber->addAction(u"页尾居中"_s, m_editor, [this] { m_editor->insertPageNumber(false); });
+    m_insertTextBox = insert->addMenu(u"文本框"_s);
+    ShapeMenus::populateTextBoxMenu(*m_insertTextBox, *m_editor);
     m_insertShape = insert->addMenu(u"形状"_s);
     ShapeMenus::populateInsertMenu(*m_insertShape, *m_editor);
     // A grid embedded in the macOS menu bar is reparented to the native menu view.
@@ -189,14 +220,66 @@ MainWindow::MainWindow() : m_editor(new PagedEditor(this)), m_file(std::make_uni
     paragraphMenu->addSeparator();
     m_paragraphSettings = paragraphMenu->addAction(u"段落设置…"_s, this, &MainWindow::showParagraphSettings);
 
+    auto *referencesMenu = menuBar()->addMenu(u"引用"_s);
+    const auto references = createReferenceCommands(*referencesMenu, *m_editor);
+    auto *reviewMenu = menuBar()->addMenu(u"审阅"_s);
+    const auto review = createReviewCommands(*reviewMenu, *m_editor, *commentPane, *newComment);
+    comments->addAction(review.showComments);
+
     auto *view = menuBar()->addMenu(u"视图"_s);
-    auto *zoomIn = view->addAction(u"放大"_s, QKeySequence::ZoomIn, this, [this] { m_editor->setZoom(m_editor->zoom() + 10); });
-    auto *zoomOut = view->addAction(u"缩小"_s, QKeySequence::ZoomOut, this, [this] { m_editor->setZoom(m_editor->zoom() - 10); });
-    auto *actualSize = view->addAction(u"实际大小"_s, QKeySequence(u"Ctrl+0"_s), this, [this] { m_editor->setZoom(100); });
+    auto *headings = view->addAction(u"大纲"_s, this, [this] {
+        m_focusView->setChecked(false);
+        m_navigation->showHeadings();
+    });
+    headings->setObjectName(u"viewHeadings"_s);
+    m_focusView = view->addAction(u"专注"_s);
+    m_focusView->setObjectName(u"viewFocus"_s);
+    m_focusView->setCheckable(true);
     view->addSeparator();
-    auto *pageGuides = view->addAction(u"显示页眉页脚边界"_s, m_editor, &PagedEditor::setPageGuidesVisible);
-    pageGuides->setCheckable(true);
+    const auto displayOption = [view](const QString &name, const QString &label) {
+        auto *action = view->addAction(label);
+        action->setObjectName(name);
+        action->setCheckable(true);
+        return action;
+    };
+    auto *ruler = displayOption(u"viewRuler"_s, u"标尺"_s);
+    auto *grid = displayOption(u"viewGrid"_s, u"网格线"_s);
+    auto *navigation = displayOption(u"viewNavigation"_s, u"导航窗格"_s);
+    connect(grid, &QAction::toggled, m_editor, &PagedEditor::setPageGridVisible);
+    auto *pageGuides = displayOption(u"viewPageGuides"_s, u"显示页眉页脚边界"_s);
     pageGuides->setChecked(true);
+    connect(pageGuides, &QAction::toggled, m_editor, &PagedEditor::setPageGuidesVisible);
+    view->addSeparator();
+    auto *zoomDialog = view->addAction(u"缩放"_s, this, [this] {
+        bool accepted = false;
+        const int percent = QInputDialog::getInt(this, u"缩放"_s, u"缩放比例（%）"_s,
+                                                 m_editor->zoom(), PagedEditor::MinZoom, PagedEditor::MaxZoom, 1, &accepted);
+        if (accepted)
+            m_editor->setZoom(percent);
+        m_editor->setFocus();
+    });
+    zoomDialog->setObjectName(u"viewZoom"_s);
+    auto *actualSize = view->addAction(u"100%"_s, QKeySequence(u"Ctrl+0"_s), this, [this] { m_editor->setZoom(100); });
+    auto *fitPage = view->addAction(u"单页"_s, m_editor, [this] { m_editor->fitPage(false); });
+    auto *fitWidth = view->addAction(u"页宽"_s, m_editor, [this] { m_editor->fitPage(true); });
+    actualSize->setObjectName(u"viewActualSize"_s);
+    fitPage->setObjectName(u"viewFitPage"_s);
+    fitWidth->setObjectName(u"viewFitWidth"_s);
+    const auto syncZoom = [this, actualSize, fitPage, fitWidth] {
+        const auto mode = m_editor->zoomMode();
+        actualSize->setChecked(mode == PagedEditor::ZoomMode::Manual && m_editor->zoom() == 100);
+        fitPage->setChecked(mode == PagedEditor::ZoomMode::Page);
+        fitWidth->setChecked(mode == PagedEditor::ZoomMode::Width);
+    };
+    for (auto *action : {actualSize, fitPage, fitWidth}) {
+        action->setCheckable(true);
+        connect(action, &QAction::triggered, this, syncZoom);
+    }
+    syncZoom();
+    connect(m_editor, &PagedEditor::viewportChanged, this, syncZoom);
+    connect(m_editor, &PagedEditor::zoomModeChanged, this, syncZoom);
+    view->addAction(u"放大"_s, QKeySequence::ZoomIn, this, [this] { m_editor->setZoom(m_editor->zoom() + 10); });
+    view->addAction(u"缩小"_s, QKeySequence::ZoomOut, this, [this] { m_editor->setZoom(m_editor->zoom() - 10); });
 
     auto *central = new QWidget(this);
     auto *workspace = new QVBoxLayout(central);
@@ -285,28 +368,13 @@ MainWindow::MainWindow() : m_editor(new PagedEditor(this)), m_file(std::make_uni
     spacing->addAction(m_paragraphSettings);
     m_ribbonFormatting = {growFont, shrinkFont, indentLess, indentMore, firstLine->menuAction(), spacing->menuAction()};
 
-    auto *zoomDialog = editorAction(u"缩放"_s, [this] {
-        bool accepted = false;
-        const int percent = QInputDialog::getInt(this, u"缩放"_s, u"缩放比例（%）"_s,
-                                                 m_editor->zoom(), PagedEditor::MinZoom, PagedEditor::MaxZoom, 1, &accepted);
-        if (accepted)
-            m_editor->setZoom(percent);
-    });
-    actualSize->setIconText(u"100%"_s);
-    auto *fitPage = editorAction(u"单页"_s, [this] { m_editor->fitPage(false); });
-    auto *fitWidth = editorAction(u"页宽"_s, [this] { m_editor->fitPage(true); });
-
     auto *pictureSize = new QAction(u"图片大小"_s, this);
     connect(pictureSize, &QAction::triggered, m_editor, &PagedEditor::showPictureSizeDialog);
-    auto *pictureRotation = new QMenu(this);
-    m_editor->addPictureRotationActions(*pictureRotation);
-    auto *shapeFill = new QMenu(this);
-    auto *shapeOutline = new QMenu(this);
-    ShapeMenus::populatePaintMenu(*shapeFill, *m_editor, false);
-    ShapeMenus::populatePaintMenu(*shapeOutline, *m_editor, true);
+
+
     const auto homeCommands = createHomeCommands(*this, *m_editor);
     m_ribbon = new Ribbon({
-        .undo = m_undo, .redo = m_redo, .newFile = newFile, .open = open, .save = save,
+        .undo = m_undo, .redo = m_redo, .newFile = newFile, .open = open, .save = save, .print = print,
         .home = homeCommands,
         .table = createTableRibbon(*this, *m_editor, *homeCommands.sort),
         .paste = m_paste, .cut = m_cut, .copy = m_copy,
@@ -315,24 +383,90 @@ MainWindow::MainWindow() : m_editor(new PagedEditor(this)), m_file(std::make_uni
         .fontColor = m_fontColor, .indentLess = indentLess, .indentMore = indentMore,
         .firstLine = firstLine, .alignments = m_alignments, .spacing = spacing,
         .find = find, .replace = replace, .selectionPane = selectionPaneAction,
-        .pageBreak = m_pageBreak, .insertTable = m_insertTable,
+        .cover = m_cover, .blankPage = m_blankPage, .pageBreak = m_pageBreak, .insertTable = m_insertTable,
+        .link = m_link, .comments = comments, .references = references, .review = review,
+        .header = header, .footer = footer, .pageNumber = pageNumber,
         .insertPicture = m_insertPicture, .insertShape = m_insertShape, .insertTextBox = m_insertTextBox,
+        .headings = headings, .focusView = m_focusView, .ruler = ruler, .pageGrid = grid, .navigation = navigation,
         .zoom = zoomDialog, .actualSize = actualSize, .fitPage = fitPage, .fitWidth = fitWidth,
-        .pictureSize = pictureSize, .pictureRotation = pictureRotation, .shapeFill = shapeFill, .shapeOutline = shapeOutline,
+        .pictureSize = pictureSize, .picture = PictureMenus::create(*this, *m_editor), .editor = m_editor,
+        .shape = ShapeMenus::create(*this, *m_editor),
     }, m_fonts, m_size, central);
     workspace->addWidget(m_ribbon);
     connect(m_editor, &PagedEditor::tableLayoutRequested, this, [this] {
         m_ribbon->showTableTools(m_editor->hasTableTarget(), true);
     });
     m_findBar = new FindBar(*m_editor, central);
-    connect(m_editor, &PagedEditor::findRequested, m_findBar, &FindBar::begin);
+    connect(m_editor, &PagedEditor::findRequested, this, &MainWindow::beginFind);
     connect(m_editor, &PagedEditor::paragraphSettingsRequested, this, &MainWindow::showParagraphSettings);
     workspace->addWidget(m_findBar);
-    workspace->addWidget(m_editor, 1);
+    auto *splitter = new QSplitter(Qt::Horizontal, central);
+    splitter->setObjectName(u"documentViewSplitter"_s);
+    splitter->setChildrenCollapsible(false);
+    splitter->setHandleWidth(4);
+    splitter->setStyleSheet(u"#documentViewSplitter::handle { background: #d5dfe9; }"_s);
+    m_navigation = new NavigationPane(*m_editor, splitter);
+    auto *rulers = new DocumentRulers(*m_editor, splitter);
+    splitter->addWidget(m_navigation);
+    splitter->addWidget(rulers);
+    splitter->addWidget(commentPane);
+    splitter->setStretchFactor(0, 0);
+    splitter->setStretchFactor(1, 1);
+    splitter->setStretchFactor(2, 0);
+    workspace->addWidget(splitter, 1);
     setCentralWidget(central);
+
+    connect(navigation, &QAction::triggered, this, [this](bool open) {
+        if (open)
+            m_focusView->setChecked(false);
+        m_navigation->setOpen(open);
+        if (!open)
+            m_editor->setFocus();
+    });
+    connect(m_navigation, &NavigationPane::openChanged, navigation, &QAction::setChecked);
+    connect(ruler, &QAction::toggled, this, [this, rulers](bool show) {
+        rulers->setRulersVisible(show && !m_focusView->isChecked());
+    });
 
     m_documentStatus = new DocumentStatusBar(*m_editor, this);
     setStatusBar(m_documentStatus);
+    auto *exitFocus = new QPushButton(u"退出专注"_s, m_editor->viewport());
+    exitFocus->setObjectName(u"exitFocusView"_s);
+    exitFocus->setToolTip(u"退出专注（Esc）"_s);
+    exitFocus->setStyleSheet(uR"(
+        #exitFocusView { color: #245588; background: white; border: 1px solid #9eb8d5; border-radius: 5px; padding: 5px 10px; }
+        #exitFocusView:hover { background: #edf5ff; }
+    )"_s);
+    exitFocus->adjustSize();
+    exitFocus->hide();
+    const auto placeExit = [this, exitFocus] {
+        exitFocus->move(qMax(0, m_editor->viewport()->width() - exitFocus->width() - 14), 8);
+    };
+    connect(m_editor, &PagedEditor::viewGeometryChanged, exitFocus, placeExit);
+    connect(exitFocus, &QPushButton::clicked, m_focusView, [this] { m_focusView->setChecked(false); });
+    connect(m_focusView, &QAction::toggled, this,
+        [this, rulers, ruler, selectionPane, commentPane, exitFocus, placeExit, restoreNavigation = false,
+         restoreSelection = false, restoreFind = false, restoreComments = false](bool active) mutable {
+            if (active) {
+                restoreNavigation = m_navigation->isOpen();
+                restoreSelection = !selectionPane->isHidden();
+                restoreFind = !m_findBar->isHidden();
+                restoreComments = commentPane->isOpen();
+            }
+            m_ribbon->setVisible(!active);
+            m_documentStatus->setVisible(!active);
+            m_findBar->setVisible(!active && restoreFind);
+            m_navigation->setOpen(!active && restoreNavigation);
+            selectionPane->setVisible(!active && restoreSelection);
+            commentPane->setOpen(!active && restoreComments);
+            rulers->setRulersVisible(!active && ruler->isChecked());
+            exitFocus->setVisible(active);
+            if (active) {
+                placeExit();
+                exitFocus->raise();
+            }
+            m_editor->setFocus();
+        });
 
     setStyleSheet(uR"(
         QWidget#findBar { background: #f8fafc; border-bottom: 1px solid #d3dce8; }
@@ -343,11 +477,39 @@ MainWindow::MainWindow() : m_editor(new PagedEditor(this)), m_file(std::make_uni
     connect(m_editor, &PagedEditor::editBlocked, this, [this] {
         statusBar()->showMessage(u"此处包含当前版本只能预览的内容。"_s, 3500);
     });
+    connect(m_editor, &PagedEditor::referenceNotice, this, [this](const QString &text) {
+        statusBar()->showMessage(text, 6500);
+    });
     m_editor->load(*m_file);
     m_editor->setFocus();
 }
 
 MainWindow::~MainWindow() = default;
+
+void MainWindow::beginFind(bool replace)
+{
+    m_focusView->setChecked(false);
+    if (replace) {
+        m_findBar->begin(true);
+        return;
+    }
+    m_findBar->hide();
+    m_editor->finishComposition();
+    const auto text = m_editor->selectedText();
+    const bool singleLine = m_editor->canEdit() && !text.contains(QChar::ParagraphSeparator)
+        && !text.contains(QChar::LineSeparator);
+    m_navigation->beginSearch(singleLine ? text : QString());
+}
+
+void MainWindow::keyPressEvent(QKeyEvent *event)
+{
+    if (event->key() == Qt::Key_Escape && m_focusView->isChecked()) {
+        m_focusView->setChecked(false);
+        event->accept();
+        return;
+    }
+    QMainWindow::keyPressEvent(event);
+}
 
 void MainWindow::newDocument()
 {
@@ -377,10 +539,11 @@ void MainWindow::openPath(const QString &path)
     const auto absolutePath = QFileInfo(path).absoluteFilePath();
     const int bodyRevision = m_editor->document().revision();
     const int bandRevision = m_file->bandRevision();
+    const int reviewRevision = m_file->reviewRevision();
     statusBar()->showMessage(u"正在打开 %1…"_s.arg(QFileInfo(absolutePath).fileName()));
     auto *watcher = new QFutureWatcher<std::shared_ptr<OpenDocument>>(this);
     connect(watcher, &QFutureWatcherBase::finished, this,
-            [this, watcher, request, absolutePath, bodyRevision, bandRevision] {
+            [this, watcher, request, absolutePath, bodyRevision, bandRevision, reviewRevision] {
         const auto result = watcher->result();
         watcher->deleteLater();
         if (request != m_openRequest)
@@ -390,7 +553,8 @@ void MainWindow::openPath(const QString &path)
             QMessageBox::warning(this, u"无法打开文档"_s, result->error);
             return;
         }
-        if ((bodyRevision != m_editor->document().revision() || bandRevision != m_file->bandRevision())
+        if ((bodyRevision != m_editor->document().revision() || bandRevision != m_file->bandRevision()
+             || reviewRevision != m_file->reviewRevision())
             && !confirmCloseDocument())
             return;
         if (request != m_openRequest)
@@ -432,6 +596,7 @@ bool MainWindow::saveDocument(bool choosePath)
     }
     m_path = path;
     m_file->markBandsSaved();
+    m_file->markReviewSaved();
     m_editor->document().setModified(false);
     updateState();
     statusBar()->showMessage(u"已保存"_s, 2000);
@@ -441,7 +606,7 @@ bool MainWindow::saveDocument(bool choosePath)
 bool MainWindow::confirmCloseDocument()
 {
     m_editor->finishComposition();
-    if (!m_editor->document().isModified() && !m_file->hasBandChanges())
+    if (!m_editor->document().isModified() && !m_file->hasBandChanges() && !m_file->hasReviewChanges())
         return true;
     const auto choice = QMessageBox::warning(this, u"保存更改"_s, u"是否保存当前文档的更改？"_s,
                                               QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel,
@@ -472,21 +637,9 @@ void MainWindow::changeFontSize(bool increase)
 
 void MainWindow::showInsertPictureDialog()
 {
-    QStringList extensions;
-    for (const auto &format : QImageReader::supportedImageFormats())
-        extensions.append(u"*."_s + QString::fromLatin1(format));
-    const auto filter = u"图片 (%1)"_s.arg(extensions.join(u' '));
-    const auto path = QFileDialog::getOpenFileName(this, u"插入图片"_s, {}, filter);
-    if (path.isEmpty())
-        return;
-    QImageReader reader(path);
-    reader.setAutoTransform(true);
-    auto image = reader.read();
-    if (image.isNull()) {
-        QMessageBox::warning(this, u"插入图片"_s, u"无法读取所选图片。\n%1"_s.arg(reader.errorString()));
-        return;
-    }
-    m_editor->insertPicture(std::move(image), QFileInfo(path).fileName());
+    auto picture = PictureMenus::chooseImage(*this, u"插入图片"_s);
+    if (!picture.image.isNull())
+        m_editor->insertPicture(std::move(picture.image), picture.name, true);
     m_editor->setFocus();
 }
 
@@ -627,10 +780,13 @@ void MainWindow::updateState()
     auto &document = m_editor->document();
     const auto name = m_path.isEmpty() ? u"未命名"_s : QFileInfo(m_path).fileName();
     setWindowTitle(name + u"[*] · HumpWord"_s);
-    setWindowModified(document.isModified() || m_file->hasBandChanges());
+    setWindowModified(document.isModified() || m_file->hasBandChanges() || m_file->hasReviewChanges());
     setWindowFilePath(m_path);
     m_ribbon->setDocumentName(m_path.isEmpty() ? u"空文档"_s : name);
-    m_documentStatus->setNotice(m_file->previewNotice());
+    auto notice = m_file->previewNotice();
+    if (m_editor->trackingRevisions())
+        notice = notice.isEmpty() ? u"修订中"_s : u"修订中   "_s + notice;
+    m_documentStatus->setNotice(notice);
 
     const bool canEdit = m_editor->canEdit();
     const bool canFormat = m_editor->canFormat();
@@ -639,8 +795,9 @@ void MainWindow::updateState()
     m_ribbon->setFontColor(foreground.style() == Qt::NoBrush ? QColor() : foreground.color());
     m_undo->setEnabled(document.isUndoAvailable());
     m_redo->setEnabled(document.isRedoAvailable());
-    m_copy->setEnabled(m_editor->hasSelection());
-    m_cut->setEnabled(m_editor->canCut());
+    const bool boxEditing = m_editor->isEditingTextBox();
+    m_copy->setEnabled(boxEditing ? m_editor->textBoxHasSelection() : m_editor->hasSelection());
+    m_cut->setEnabled(boxEditing ? m_editor->textBoxHasSelection() : m_editor->canCut());
     m_paste->setEnabled(m_editor->canPaste());
     m_insertPicture->setEnabled(m_editor->canPaste());
     m_insertTextBox->setEnabled(m_editor->canPaste());
@@ -648,9 +805,15 @@ void MainWindow::updateState()
     m_ribbon->showTableTools(m_editor->hasTableTarget());
     const auto shape = m_editor->selectedShape();
     m_ribbon->showPictureTools(m_editor->canTransformPicture(), shape.has_value(),
-                               shape && shape->preset == ShapePreset::Line);
-    const bool canInsertBodyBlock = canEdit && !m_editor->isInTable();
+                               shape && shape->preset == ShapePreset::Line, shape && shape->textBox);
+    const bool canInsertBodyBlock = canEdit && !boxEditing && !m_editor->isInTable();
+    m_cover->setEnabled(m_editor->canInsertCover());
+    m_blankPage->setEnabled(canInsertBodyBlock);
     m_pageBreak->setEnabled(canInsertBodyBlock);
+    m_link->setEnabled(m_editor->canLink());
+    const bool linked = m_editor->hasHyperlink();
+    m_openLink->setEnabled(linked);
+    m_removeLink->setEnabled(linked);
     const bool canInsertTable = m_editor->tableColumnLimit() > 0;
     m_insertTableDialog->setEnabled(canInsertTable);
     m_insertTable->menuAction()->setEnabled(canInsertTable);

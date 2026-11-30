@@ -1,5 +1,6 @@
 #include "layout/DocumentLayout.h"
 #include "model/inline/InlineTypography.h"
+#include "model/review/Revision.h"
 #include "editor/qt/DocumentBlock.h"
 #include "editor/qt/PictureObject.h"
 #include "layout/table/TableLayout.h"
@@ -101,7 +102,8 @@ bool DocumentLayout::needsSectionProjection(const QTextBlock &block)
     for (auto piece = block.begin(); !piece.atEnd(); ++piece) {
         const auto fragment = piece.fragment();
         const auto font = fragment.charFormat();
-        if (PictureObject::fromFormat(font) || font.isAnchor() || font.property(DocumentBlock::Highlight).value<QColor>().isValid()
+        if (PictureObject::fromFormat(font) || font.isAnchor() || font.hasProperty(RevisionMark::Property)
+            || font.hasProperty(DocumentBlock::CommentIds) || font.property(DocumentBlock::Highlight).value<QColor>().isValid()
             || font.intProperty(InlineTypography::Kind) != 0)
             return true;
         if (protectedBlock)
@@ -168,11 +170,21 @@ void DocumentLayout::appendProjectedText(QTextCursor &cursor, const QTextBlock &
         for (int i = 0; i < label.size(); ++i)
             mapping.insertions.append({0, i});
         cursor.insertText(label, labelFormat);
+    } else if (block.length() == 1 && !blockFormat.boolProperty(DocumentBlock::TableSeparator)) {
+        const auto preceding = block.previous();
+        const auto *table = preceding.isValid() ? QTextCursor(preceding).currentTable() : nullptr;
+        if (table && table->lastPosition() + 1 == block.position()) {
+            // Qt places a truly empty block on the table border. Reserve a
+            // line in the projection without adding text to the document.
+            mapping.insertions.append({0, 0});
+            cursor.insertText(QString(QChar(0x2060)), block.charFormat());
+        }
     }
     mapping.words = WordStream(block.length() - 1);
     for (auto piece = block.begin(); !piece.atEnd(); ++piece) {
         const auto fragment = piece.fragment();
         auto format = fragment.charFormat();
+        displayRevision(format);
         if (format.isAnchor()) {
             if (format.foreground().style() == Qt::NoBrush)
                 format.setForeground(QColor(5, 99, 193));
@@ -182,6 +194,8 @@ void DocumentLayout::appendProjectedText(QTextCursor &cursor, const QTextBlock &
         const auto highlight = format.property(DocumentBlock::Highlight).value<QColor>();
         if (highlight.isValid())
             format.setBackground(highlight);
+        else if (m_showComments && format.hasProperty(DocumentBlock::CommentIds) && format.background().style() == Qt::NoBrush)
+            format.setBackground(QColor(255, 240, 187));
         mapping.canPaintLines &= format.objectType() == QTextFormat::NoObject && format.background().style() == Qt::NoBrush
             && format.intProperty(InlineTypography::Kind) == 0;
         mapping.words.append(fragment.text(), format, fragment.position() - block.position());

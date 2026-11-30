@@ -1,28 +1,7 @@
 #include "editor/PagedEditor.h"
+#include "layout/drawing/ShapeGeometry.h"
 
 #include <cmath>
-
-void PagedEditor::insertShape(ShapePreset preset, const QString &name)
-{
-    finishComposition();
-    if (!canPaste()) {
-        emit editBlocked();
-        return;
-    }
-    if (hasSelection()) {
-        m_cursor.setPosition(m_selection.end());
-        m_selection.clearFlow();
-    }
-    Drawing drawing;
-    drawing.name = name;
-    drawing.lockAspect = false;
-    drawing.size = preset == ShapePreset::Line ? QSizeF(144, 4) : QSizeF(144, 80);
-    drawing.shape.emplace();
-    drawing.shape->preset = preset;
-    if (preset == ShapePreset::Line)
-        drawing.shape->fill = QColor();
-    insertDrawing(std::move(drawing), true);
-}
 
 std::optional<GraphicShape> PagedEditor::selectedShape() const
 {
@@ -30,28 +9,70 @@ std::optional<GraphicShape> PagedEditor::selectedShape() const
     return drawing && canCut() ? drawing->shape : std::nullopt;
 }
 
-void PagedEditor::setShapeColor(bool outline, const QColor &color)
+void PagedEditor::editShape(const std::function<void(GraphicShape &)> &change)
 {
     finishComposition();
     const auto drawing = selectedPicture();
     if (!drawing || !drawing->shape || !canCut())
         return;
-    auto changed = std::make_shared<Drawing>(*drawing);
-    auto &paint = outline ? changed->shape->outline : changed->shape->fill;
-    if (paint != color) {
-        paint = color;
-        replaceSelectedPicture(changed);
+    auto updated = std::make_shared<Drawing>(*drawing);
+    change(*updated->shape);
+    if (*updated->shape == *drawing->shape)
+        return;
+    if (auto &anchor = updated->anchor; anchor && updated->shape->preset != drawing->shape->preset
+        && (anchor->wrap == PictureWrap::Tight || anchor->wrap == PictureWrap::Through)) {
+        const auto path = ShapeGeometry::path(updated->shape->preset, QRectF(0, 0, 21600, 21600));
+        anchor->polygon = path.toFillPolygon();
     }
+    replaceSelectedPicture(updated);
+}
+
+void PagedEditor::setShapePreset(ShapePreset preset)
+{
+    editShape([preset](GraphicShape &shape) {
+        if (preset != ShapePreset::Line)
+            shape.preset = preset;
+    });
+}
+
+void PagedEditor::setShapeStyle(const QColor &fill, const QColor &outline, qreal width)
+{
+    editShape([&](GraphicShape &shape) {
+        shape.fill = fill;
+        shape.outline = outline;
+        shape.outlineWidth = width;
+    });
+}
+
+void PagedEditor::setShapeColor(bool outline, const QColor &color)
+{
+    editShape([&](GraphicShape &shape) { (outline ? shape.outline : shape.fill) = color; });
 }
 
 void PagedEditor::setShapeOutlineWidth(qreal width)
 {
-    finishComposition();
-    const auto drawing = selectedPicture();
-    if (!drawing || !drawing->shape || !canCut() || !std::isfinite(width) || width <= 0
-        || drawing->shape->outlineWidth == width)
-        return;
-    auto changed = std::make_shared<Drawing>(*drawing);
-    changed->shape->outlineWidth = width;
-    replaceSelectedPicture(changed);
+    if (std::isfinite(width) && width > 0)
+        editShape([width](GraphicShape &shape) { shape.outlineWidth = width; });
+}
+
+void PagedEditor::setShapeTextDirection(TextBoxDirection direction)
+{
+    editShape([direction](GraphicShape &shape) {
+        if (shape.preset == ShapePreset::Line)
+            return;
+        if (!shape.text)
+            shape.text.emplace();
+        shape.text->direction = direction;
+    });
+}
+
+void PagedEditor::setShapeTextAlignment(Qt::Alignment alignment)
+{
+    editShape([alignment](GraphicShape &shape) {
+        if (shape.preset == ShapePreset::Line)
+            return;
+        if (!shape.text)
+            shape.text.emplace();
+        shape.text->verticalAlignment = alignment;
+    });
 }

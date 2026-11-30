@@ -73,7 +73,7 @@ DOCX 打开时先读取内容树、分节、样式和编号，再将可编辑内
 | 1 | 表格 | 已支持插入、普通单元格编辑和复杂表格预览 | 参考 `TableGrid`、`TableParser`、`TableLayouter` 和 `TablePagination`，验收项见下方 |
 | 2 | 中文排版、段落样式与编号 | 已有正文混排字体、自动间距、常见标点断行、段落设置和制表位 | 用 `mix-demo.docx`、`paragraph-demo.docx` 验证正文排版。后续完善标点压缩、文档网格、样式、项目符号与多级编号，用 `outline-demo.docx` 验证编号 |
 | 3 | 图片与对象排版 | 已支持图片和预设形状的插入、变换和锚定环绕，横排文本框的文字编辑以及绘图选择窗格 | 对照 `Drawing`、`ShapePainter`、`DrawingParser` 和 `DrawingSerializer`，用 `graphic-demo.docx`、`wrap-demo.docx` 和 `shape-demo.docx` 验证 |
-| 4 | 打印和 PDF | 已有独立页面布局 | 打印与 PDF 输出共用页面布局。参考 `PrintPages`，核对 `pages-demo.docx` 的页数和纸张尺寸 |
+| 4 | 打印和 PDF | 已支持打印机选择、份数和逐份打印、打印范围、逐页预览以及保存为 PDF | 复用编辑器分页结果。回归测试覆盖不连续页码输出和横纵页面混合导出 |
 | 5 | 编辑工具与文档对象 | 已接入正文查找替换、基本格式、分页符、结构化剪贴板及已有页眉页脚文字编辑 | 页码插入、链接、目录、批注、脚注与修订。使用 `find-demo.docx`、`link-demo.docx`、`toc-demo.docx` 和 `review-*.docx` |
 
 ### 表格验收清单

@@ -1,11 +1,15 @@
 #include "io/docx/drawing/DocxPicture.h"
+#include <limits>
 #include "io/docx/DocxXml.h"
+#include "io/docx/DocxParagraph.h"
 #include "io/docx/drawing/AnchorXml.h"
 #include "io/docx/drawing/DocxShape.h"
+#include "io/docx/drawing/PictureAppearanceXml.h"
 #include "layout/drawing/PictureGeometry.h"
 
 #include <QBuffer>
-#include <QSet>
+#include <QDir>
+#include <QUrl>
 #include <QtMath>
 
 using namespace Qt::StringLiterals;
@@ -127,7 +131,7 @@ quint64 greatestDrawingId(const QDomElement &element)
 
 }
 
-PictureRef readPicture(const QDomElement &drawing, const ImageLoader &loadImage)
+PictureRef readPicture(const QDomElement &drawing, const Styles &styles)
 {
     auto container = drawingChild(drawing, u"inline", WordDrawing);
     std::optional<PictureAnchor> anchor;
@@ -146,7 +150,7 @@ PictureRef readPicture(const QDomElement &drawing, const ImageLoader &loadImage)
     QDomElement properties;
     QDomElement locks;
     if (!wordShape.isNull()) {
-        result.shape = readShape(wordShape, elementNamespace(data));
+        result.shape = readShape(wordShape, elementNamespace(data), styles);
         if (!result.shape)
             return {};
         properties = findDrawingChild(wordShape, u"spPr", WordShapeNs);
@@ -154,12 +158,13 @@ PictureRef readPicture(const QDomElement &drawing, const ImageLoader &loadImage)
     } else {
         const auto fill = drawingChild(picture, u"blipFill", PictureDrawing);
         const auto id = embedId(drawingChild(fill, u"blip", Drawing));
-        if (id.isEmpty() || !loadImage)
+        if (id.isEmpty() || !styles.loadImage)
             return {};
-        result.image = loadImage(id);
+        result.image = styles.loadImage(id);
         if (result.image.isNull())
             return {};
         properties = drawingChild(picture, u"spPr", PictureDrawing);
+        result.appearance = readPictureAppearance(fill, properties, elementNamespace(data));
         const auto nonVisual = drawingChild(picture, u"nvPicPr", PictureDrawing);
         locks = drawingChild(drawingChild(nonVisual, u"cNvPicPr", PictureDrawing), u"picLocks", Drawing);
     }
@@ -228,7 +233,7 @@ static QDomElement rewritePlacement(QDomDocument &xml, const QDomElement &source
     return run;
 }
 
-QDomElement rewritePicture(QDomDocument &xml, const QDomElement &sourceRun, const Picture &before, const Picture &picture)
+QDomElement PictureWriter::rewrite(QDomDocument &xml, const QDomElement &sourceRun, const Picture &before, const Picture &picture)
 {
     auto run = before.anchor == picture.anchor ? xml.importNode(sourceRun, true).toElement()
                                                : rewritePlacement(xml, sourceRun, picture);
@@ -238,13 +243,17 @@ QDomElement rewritePicture(QDomDocument &xml, const QDomElement &sourceRun, cons
     auto node = isShape ? findDrawingChild(data, u"wsp", WordShapeNs) : drawingChild(data, u"pic", PictureDrawing);
     if (node.isNull())
         return {};
-    if (before.hidden != picture.hidden) {
+    if (before.hidden != picture.hidden || before.description != picture.description) {
         auto metadata = drawingChild(container, u"docPr", WordDrawing);
         if (!metadata.isNull()) {
             if (picture.hidden)
                 metadata.setAttribute(u"hidden"_s, 1);
             else
                 metadata.removeAttribute(u"hidden"_s);
+            if (picture.description.isEmpty())
+                metadata.removeAttribute(u"descr"_s);
+            else
+                metadata.setAttribute(u"descr"_s, picture.description);
         }
     }
 
@@ -268,7 +277,7 @@ QDomElement rewritePicture(QDomDocument &xml, const QDomElement &sourceRun, cons
         }
         setExtent(extent, picture.size);
     }
-    if (resized || transformed) {
+    if (resized || transformed || (!isShape && shape.isNull() && before.appearance != picture.appearance)) {
         if (shape.isNull()) {
             shape = xml.createElementNS(pic, u"pic:spPr"_s);
             node.insertAfter(shape, drawingChild(node, u"blipFill", PictureDrawing));
@@ -283,7 +292,7 @@ QDomElement rewritePicture(QDomDocument &xml, const QDomElement &sourceRun, cons
             offset.setAttribute(u"y"_s, 0);
             transform.appendChild(offset);
         }
-        if (transformed)
+        if (transformed || newTransform)
             setTransform(transform, picture);
         if (resized || newTransform) {
             auto extent = drawingChild(transform, u"ext", Drawing);
@@ -324,19 +333,56 @@ QDomElement rewritePicture(QDomDocument &xml, const QDomElement &sourceRun, cons
             setLock(settings, u"picLocks");
         }
     }
+    if (!isShape) {
+        auto fill = drawingChild(node, u"blipFill", PictureDrawing);
+        if (before.image != picture.image) {
+            auto blip = drawingChild(fill, u"blip", Drawing);
+            const auto oldId = embedId(blip);
+            if (oldId.isEmpty())
+                return {};
+            const auto id = storeImage(picture.image.pixels());
+            if (id.isEmpty())
+                return {};
+            const auto rel = relationshipNamespace(strict);
+            auto attributes = blip.attributes();
+            for (int i = attributes.count() - 1; i >= 0; --i) {
+                const auto attribute = attributes.item(i).toAttr();
+                const auto name = attribute.name();
+                if ((localName(name) == u"embed" || localName(name) == u"link")
+                    && resolveNamespace(blip, prefixOf(name)) == rel)
+                    blip.removeAttributeNode(attribute);
+            }
+            blip.setAttribute(u"xmlns:r"_s, rel);
+            blip.setAttribute(u"r:embed"_s, id);
+            blip.removeChild(drawingChild(blip, u"extLst", Drawing));
+            m_replacedImages.insert(oldId);
+        }
+        if (before.appearance != picture.appearance)
+            writePictureAppearance(xml, fill, shape, a, picture.appearance, &before.appearance);
+    }
     if (isShape && before.shape && before.shape != picture.shape) {
         writeShapeStyle(xml, shape, a, *picture.shape, &*before.shape);
-        if (picture.shape->text && picture.shape->text != before.shape->text)
-            writeShapeText(xml, node, *picture.shape->text);
+        if (picture.shape->text && picture.shape->text != before.shape->text) {
+            auto body = findDrawingChild(node, u"bodyPr", WordShapeNs);
+            if (body.isNull()) {
+                body = xml.createElementNS(QString(WordShapeNs), u"wps:bodyPr"_s);
+                node.appendChild(body);
+            }
+            const auto *old = before.shape->text ? &*before.shape->text : nullptr;
+            writeShapeTextProperties(body, *picture.shape->text, old);
+            if ((!old || picture.shape->text->paragraphs != old->paragraphs)
+                && !writeShapeText(xml, node, *picture.shape->text, *this, old))
+                return {};
+        }
     }
     return run;
 }
 
-PictureWriter::PictureWriter(ZipPackage &parts, const QString &mainPart, const QDomDocument &source)
+PictureWriter::PictureWriter(DocxPackage &parts, const QString &mainPart, const QDomDocument &source)
     : m_parts(parts), m_base(mainPart.left(mainPart.lastIndexOf(u'/') + 1)),
       m_relationshipPart(m_base + u"_rels/"_s + mainPart.mid(m_base.size()) + u".rels"_s),
       m_strict(elementNamespace(source.documentElement()) == StrictWordNs),
-      m_nextDrawing(greatestDrawingId(source.documentElement()) + 1)
+      m_nextDrawing(greatestDrawingId(source.documentElement()) + 1), m_sourceRoot(source.documentElement())
 {
 }
 
@@ -345,7 +391,7 @@ bool PictureWriter::openRelationships()
     if (!m_relationships.isNull())
         return true;
     if (m_parts.contains(m_relationshipPart)) {
-        if (!readXml(m_relationships, m_parts.value(m_relationshipPart))) {
+        if (!readXml(m_relationships, m_parts.value(m_relationshipPart).readAll())) {
             m_error = u"无法读取 DOCX 文档关系。"_s;
             return false;
         }
@@ -397,7 +443,7 @@ QString PictureWriter::storeImage(const QImage &image)
 {
     if (!openRelationships())
         return {};
-    if (m_contentTypes.isNull() && !readXml(m_contentTypes, m_parts.value(QString(ContentTypes)))) {
+    if (m_contentTypes.isNull() && !readXml(m_contentTypes, m_parts.value(QString(ContentTypes)).readAll())) {
         m_error = u"无法读取 DOCX 内容类型。"_s;
         return {};
     }
@@ -436,7 +482,7 @@ QString PictureWriter::storeImage(const QImage &image)
 
 QDomElement PictureWriter::drawing(QDomDocument &xml, const Picture &picture)
 {
-    const auto id = picture.shape ? QString() : storeImage(picture.image);
+    const auto id = picture.shape ? QString() : storeImage(picture.image.pixels());
     if (!picture.shape && id.isEmpty())
         return {};
     const auto wp = drawingNamespace(WordDrawing, m_strict);
@@ -482,16 +528,11 @@ QDomElement PictureWriter::drawing(QDomDocument &xml, const Picture &picture)
         writeShapeStyle(xml, shape, a, *picture.shape);
         auto body = add(xml, node, u"wps:bodyPr"_s);
         if (const auto &text = picture.shape->text) {
-            nonVisual.setAttribute(u"txBox"_s, 1);
-            body.setAttribute(u"lIns"_s, qRound64(text->insets.left() * EmuPerPixel));
-            body.setAttribute(u"tIns"_s, qRound64(text->insets.top() * EmuPerPixel));
-            body.setAttribute(u"rIns"_s, qRound64(text->insets.right() * EmuPerPixel));
-            body.setAttribute(u"bIns"_s, qRound64(text->insets.bottom() * EmuPerPixel));
-            if (text->verticalAlignment.testFlag(Qt::AlignVCenter))
-                body.setAttribute(u"anchor"_s, u"ctr"_s);
-            else if (text->verticalAlignment.testFlag(Qt::AlignBottom))
-                body.setAttribute(u"anchor"_s, u"b"_s);
-            writeShapeText(xml, node, *text);
+            if (picture.shape->textBox)
+                nonVisual.setAttribute(u"txBox"_s, 1);
+            writeShapeTextProperties(body, *text);
+            if (!writeShapeText(xml, node, *text, *this))
+                return {};
         }
         return drawing;
     }
@@ -507,15 +548,140 @@ QDomElement PictureWriter::drawing(QDomDocument &xml, const Picture &picture)
     add(xml, stretch, u"a:fillRect"_s);
     auto shape = add(xml, node, u"pic:spPr"_s);
     writeTransform(shape);
-    auto geometry = add(xml, shape, u"a:prstGeom"_s, {{u"prst"_s, u"rect"_s}});
-    add(xml, geometry, u"a:avLst"_s);
+    writePictureAppearance(xml, fill, shape, a, picture.appearance);
     return drawing;
 }
 
-void PictureWriter::finish()
+void PictureWriter::removeUnusedImages(const QDomDocument &result)
 {
+    if (m_replacedImages.isEmpty())
+        return;
+    auto unused = m_replacedImages;
+    for (auto node = QDomNode(result.documentElement()); !node.isNull() && !unused.isEmpty();) {
+        const auto attributes = node.attributes();
+        for (int i = 0; i < attributes.count(); ++i)
+            unused.remove(attributes.item(i).nodeValue());
+        if (!node.firstChild().isNull()) {
+            node = node.firstChild();
+        } else {
+            while (!node.isNull() && node.nextSibling().isNull())
+                node = node.parentNode();
+            node = node.nextSibling();
+        }
+    }
+    if (unused.isEmpty())
+        return;
+
+    const auto pathFor = [](const QDomElement &rel, const QString &base) {
+        const auto target = QUrl::fromPercentEncoding(rel.attribute(u"Target"_s).toUtf8());
+        return QDir::cleanPath(target.startsWith(u'/') ? target.mid(1) : base + target);
+    };
+    QSet<QString> media;
+    const auto root = m_relationships.documentElement();
+    for (auto rel = root.firstChildElement(); !rel.isNull();) {
+        const auto next = rel.nextSiblingElement();
+        const auto type = rel.attribute(u"Type"_s);
+        if (unused.contains(rel.attribute(u"Id"_s)) && type == relationshipNamespace(m_strict) + u"/image"_s
+            && rel.attribute(u"TargetMode"_s) != u"External") {
+            media.insert(pathFor(rel, m_base));
+            m_relationships.documentElement().removeChild(rel);
+        }
+        rel = next;
+    }
+
+    const auto keepReferenced = [&](const QDomDocument &relations, const QString &base) {
+        const auto relationships = relations.documentElement();
+        for (auto rel = relationships.firstChildElement(); !rel.isNull(); rel = rel.nextSiblingElement()) {
+            if (rel.attribute(u"TargetMode"_s) != u"External")
+                media.remove(pathFor(rel, base));
+        }
+    };
+    keepReferenced(m_relationships, m_base);
+    for (auto it = m_parts.cbegin(); it != m_parts.cend() && !media.isEmpty(); ++it) {
+        const auto &path = it.key();
+        if (path == m_relationshipPart || !path.endsWith(u".rels"))
+            continue;
+        const auto directory = path.lastIndexOf(u"_rels/"_s);
+        if (directory < 0)
+            continue;
+        QDomDocument relations;
+        if (!readXml(relations, it->readAll()))
+            return;
+        keepReferenced(relations, path.left(directory));
+    }
+
+    for (const auto &path : media)
+        m_parts.remove(path);
+    auto types = m_contentTypes.documentElement();
+    for (auto type = types.firstChildElement(); !type.isNull();) {
+        const auto next = type.nextSiblingElement();
+        const auto part = QUrl::fromPercentEncoding(type.attribute(u"PartName"_s).toUtf8());
+        if (localName(type.tagName()) == u"Override" && part.startsWith(u'/') && media.contains(part.mid(1))) {
+            types.removeChild(type);
+            m_contentTypesChanged = true;
+        }
+        type = next;
+    }
+}
+
+QString PictureWriter::bookmarkId(const QString &name)
+{
+    if (m_nextBookmark < 0) {
+        m_nextBookmark = 0;
+        visitElements(m_sourceRoot, [this](const QDomElement &node) {
+            if (!isWord(node, u"bookmarkStart"))
+                return;
+            const auto id = attr(node, u"id").toLongLong();
+            if (id < std::numeric_limits<qint64>::max())
+                m_nextBookmark = qMax(m_nextBookmark, id + 1);
+            m_bookmarks.insert(attr(node, u"name"));
+        });
+    }
+    if (m_bookmarks.contains(name) || m_nextBookmark == std::numeric_limits<qint64>::max())
+        return {};
+    m_bookmarks.insert(name);
+    return QString::number(m_nextBookmark++);
+}
+
+void PictureWriter::deferRevisionId(QDomElement wrapper, const QString &id)
+{
+    m_pendingRevisionIds.append({std::move(wrapper), id});
+}
+
+void PictureWriter::assignRevisionIds(const QDomElement &root)
+{
+    if (m_pendingRevisionIds.isEmpty())
+        return;
+    QSet<qint64> used;
+    visitElements(root, [&used](const QDomElement &node) {
+        if (!isTrackChangeElement(node))
+            return;
+        bool valid = false;
+        const auto id = attr(node, u"id").toLongLong(&valid);
+        if (valid)
+            used.insert(id);
+    });
+    qint64 next = 0;
+    for (auto &[wrapper, requested] : m_pendingRevisionIds) {
+        bool valid = false;
+        auto id = requested.toLongLong(&valid);
+        if (!valid || used.contains(id)) {
+            while (used.contains(next))
+                next = next == std::numeric_limits<qint64>::max() ? 0 : next + 1;
+            id = next;
+        }
+        used.insert(id);
+        setAttr(wrapper, u"id", QString::number(id));
+    }
+    m_pendingRevisionIds.clear();
+}
+
+void PictureWriter::finish(const QDomDocument &result)
+{
+    assignRevisionIds(result.documentElement());
     if (!m_changed)
         return;
+    removeUnusedImages(result);
     m_parts.insert(m_relationshipPart, m_relationships.toByteArray(-1));
     if (m_contentTypesChanged)
         m_parts.insert(QString(ContentTypes), m_contentTypes.toByteArray(-1));

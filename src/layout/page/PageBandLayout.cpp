@@ -30,6 +30,15 @@ QString formatPageNumber(qint64 number, const QString &format)
 }
 }
 
+QString DocumentLayout::pageLabel(int index) const
+{
+    const auto &list = pages();
+    if (index < 0 || index >= list.size())
+        return {};
+    const auto &page = list.at(index);
+    return formatPageNumber(page.number, m_sections.at(page.section).numberFormat);
+}
+
 std::unique_ptr<QTextDocument> DocumentLayout::createBandLayout(const PageSection &section, const Story &band,
                                                             qint64 number, int sectionPages, int totalPages) const
 {
@@ -117,6 +126,17 @@ std::optional<DocumentLayout::PageBandLayout> DocumentLayout::pageBand(const Pag
     auto document = createBandLayout(section, *band, page.number, m_sectionPageCounts.at(page.section), int(m_pages.size()));
     const qreal y = header ? section.headerDistance : page.paper.height() - section.footerDistance - document->size().height();
     return PageBandLayout{std::move(document), band.get(), y, header};
+}
+
+std::optional<DocumentLayout::BandText> DocumentLayout::bandText(int index, bool header) const
+{
+    ensurePages();
+    if (index < 0 || index >= m_pages.size() || !m_pages.at(index).hasBody())
+        return {};
+    auto band = pageBand(m_pages.at(index), header);
+    if (!band)
+        return {};
+    return BandText{std::move(band->document), band->story->partName, band->header};
 }
 
 std::optional<DocumentLayout::BandText> DocumentLayout::bandTextAt(int index, QPointF point) const

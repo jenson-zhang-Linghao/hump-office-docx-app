@@ -3,15 +3,21 @@
 #include "editor/qt/DocumentBlock.h"
 #include "editor/qt/PictureObject.h"
 #include "io/docx/DocxParagraph.h"
+#include "io/docx/reference/DocxReferences.h"
+#include "io/docx/DocxSourceIndex.h"
 #include "io/docx/DocxXml.h"
 #include "io/docx/table/DocxTable.h"
 #include "io/zip/ZipPackage.h"
 
 #include <QDir>
+#include <QDateTime>
+#include <limits>
 #include <QFileInfo>
 #include <QHash>
 #include "model/style/GalleryStyles.h"
+#include "model/document/CoverPage.h"
 #include <algorithm>
+#include <array>
 #include <QDomDocument>
 #include <QSet>
 #include <QTextBlock>
@@ -39,19 +45,40 @@ qsizetype countTextCharacters(QStringView text)
     return count;
 }
 
-qsizetype countProtectedCharacters(const QDomElement &element)
+void scanProtectedText(const QDomElement &element, DocumentStatistics &stats, QString &text)
 {
     if (isWord(element, u"del") || isWord(element, u"moveFrom"))
-        return 0;
-    if (isWord(element, u"t"))
-        return countTextCharacters(element.text());
+        return;
+    if (isWord(element, u"t")) {
+        text += element.text();
+        return;
+    }
+    if (isWord(element, u"tab") || isWord(element, u"br") || isWord(element, u"cr")) {
+        text += u' ';
+        return;
+    }
     if (localName(element.tagName()) == u"AlternateContent"
-        && elementNamespace(element) == u"http://schemas.openxmlformats.org/markup-compatibility/2006")
-        return countProtectedCharacters(element.firstChildElement());
-    qsizetype count = 0;
+        && elementNamespace(element) == u"http://schemas.openxmlformats.org/markup-compatibility/2006") {
+        scanProtectedText(element.firstChildElement(), stats, text);
+        return;
+    }
+    const bool paragraph = isWord(element, u"p");
+    QString paragraphText;
+    auto &output = paragraph ? paragraphText : text;
     for (auto node = element.firstChildElement(); !node.isNull(); node = node.nextSiblingElement())
-        count += countProtectedCharacters(node);
-    return count;
+        scanProtectedText(node, stats, output);
+    if (paragraph)
+        stats.addParagraph(paragraphText);
+}
+
+DocumentStatistics protectedStatistics(const QDomElement &element)
+{
+    DocumentStatistics result;
+    QString text;
+    scanProtectedText(element, result, text);
+    if (!text.isEmpty())
+        result.addParagraph(text);
+    return result;
 }
 
 const QByteArray DefaultContentTypes = R"(<?xml version="1.0" encoding="UTF-8"?>
@@ -89,13 +116,13 @@ struct PartRelationships
     }
 };
 
-PartRelationships readRelationships(const ZipPackage &parts, const QString &source)
+PartRelationships readRelationships(const DocxPackage &parts, const QString &source)
 {
     const qsizetype slash = source.lastIndexOf(u'/');
     const QString base = source.left(slash + 1);
     const QString rels = base + u"_rels/"_s + source.mid(slash + 1) + u".rels"_s;
     QDomDocument xml;
-    if (!readXml(xml, parts.value(rels)))
+    if (!readXml(xml, parts.value(rels).readAll()))
         return {};
     PartRelationships result;
     for (auto rel = xml.documentElement().firstChildElement(); !rel.isNull(); rel = rel.nextSiblingElement()) {
@@ -212,7 +239,7 @@ PageSection readSection(const QDomElement &properties, const PageSection &previo
 
 struct DocxFile::Data
 {
-    ZipPackage parts;
+    DocxPackage parts;
     QString mainPart = MainPart;
     QDomDocument document;
     QDomDocument styles;
@@ -224,9 +251,24 @@ struct DocxFile::Data
     Document model;
     QList<Table> previews;
     QList<TableSource> editableTables;
+    SourceIndex bodySources;
+    QHash<QString, int> bookmarks;
+    std::array<QMap<int, QString>, 2> notes;
+    std::array<QSet<int>, 2> addedNotes;
+    QList<CitationSource> citations;
+    QList<CitationSource> addedCitations;
+    QString bibliographyPart;
+    QMap<int, DocumentComment> comments;
+    QSet<int> newComments;
+    QSet<int> bodyCommentIds;
+    qint64 nextRevisionId = 0;
+    int reviewRevision = 0;
+    bool savedTracking = false;
     bool hasSignatures = false;
     bool bandsModified = false;
     int bandRevision = 0;
+    struct BandReference { int section; bool header; int slot; QString id; };
+    QList<BandReference> newBandReferences;
 
     void readModel();
 };
@@ -356,7 +398,7 @@ bool DocxFile::populateEditableBand(const QString &part, QTextDocument &document
     QList<BlockSource> blocks;
     QList<RunSource> runs;
     QList<BandFieldSource> fields;
-    if (!readXml(xml, m_data->parts.value(part)) || !editableBand(xml, Styles(m_data->styles), story, blocks, runs, fields))
+    if (!readXml(xml, m_data->parts.value(part).readAll()) || !editableBand(xml, Styles(m_data->styles), story, blocks, runs, fields))
         return false;
     DocumentAdapter::populateFragment(document, story);
     document.setModified(false);
@@ -373,7 +415,7 @@ bool DocxFile::updateBand(const QString &part, const QTextDocument &document)
     QList<BandFieldSource> fields;
     const Styles styles(data.styles);
     const auto edited = DocumentAdapter::captureBody(document, {}, part);
-    if (data.hasSignatures || !edited || !readXml(xml, data.parts.value(part))
+    if (data.hasSignatures || !edited || !readXml(xml, data.parts.value(part).readAll())
         || !editableBand(xml, styles, original, blocks, runs, fields))
         return false;
     auto root = xml.documentElement();
@@ -451,7 +493,7 @@ bool DocxFile::open(const QString &path, QString &error)
         return false;
     incoming->mainPart = readRelationships(incoming->parts, {}).find(u"officeDocument"_s);
     if (incoming->mainPart.isEmpty()
-        || !readXml(incoming->document, incoming->parts.value(incoming->mainPart))
+        || !readXml(incoming->document, incoming->parts.value(incoming->mainPart).readAll())
         || !isWord(incoming->document.documentElement(), u"document")
         || child(incoming->document.documentElement(), u"body").isNull()) {
         error = u"找不到有效的 DOCX 正文。"_s;
@@ -459,7 +501,7 @@ bool DocxFile::open(const QString &path, QString &error)
     }
     const auto styles = readRelationships(incoming->parts, incoming->mainPart).find(u"styles"_s);
     if (!styles.isEmpty())
-        readXml(incoming->styles, incoming->parts.value(styles));
+        readXml(incoming->styles, incoming->parts.value(styles).readAll());
     for (auto it = incoming->parts.cbegin(); it != incoming->parts.cend(); ++it)
         incoming->hasSignatures |= it.key().startsWith(u"_xmlsignatures/");
     incoming->readModel();
@@ -470,6 +512,22 @@ bool DocxFile::open(const QString &path, QString &error)
 void DocxFile::Data::readModel()
 {
     const auto body = child(document.documentElement(), u"body");
+    std::array<QHash<int, int>, 2> noteNumbers;
+    visitElements(body, [this, &noteNumbers](const QDomElement &node) {
+        if (isTrackChangeElement(node)) {
+            const auto id = attr(node, u"id").toLongLong();
+            if (id < std::numeric_limits<qint64>::max())
+                nextRevisionId = qMax(nextRevisionId, id + 1);
+        }
+        const auto tag = node.tagName();
+        const auto name = localName(tag);
+        if ((name == u"footnoteReference" || name == u"endnoteReference") && isWord(node, name)) {
+            auto &numbers = noteNumbers[name == u"footnoteReference" ? 0 : 1];
+            const int id = integer(node, u"id", -1);
+            if (id >= 0 && !numbers.contains(id))
+                numbers.insert(id, int(numbers.size()) + 1);
+        }
+    });
     QHash<QString, PartRelationships> links;
     const auto relationship = [&](const QString &source, const QString &type, const QString &id = QString{}) {
         auto entry = links.constFind(source);
@@ -477,26 +535,66 @@ void DocxFile::Data::readModel()
             entry = links.insert(source, readRelationships(parts, source));
         return entry->find(type, id);
     };
-    QHash<QString, QImage> images;
+    Styles styleReader(styles);
+    styleReader.noteNumber = [&noteNumbers](NoteKind kind, int id) { return noteNumbers.at(int(kind)).value(id, id); };
+    for (const auto kind : {NoteKind::Footnote, NoteKind::Endnote}) {
+        QDomDocument noteXml;
+        if (readXml(noteXml, parts.value(relationship(mainPart, notePartType(kind))).readAll()))
+            notes.at(int(kind)) = readNotes(noteXml, kind, styleReader);
+    }
+    auto customParts = readRelationships(parts, mainPart).partsById.value(u"customXml"_s).values();
+    customParts.sort();
+    customParts.removeDuplicates();
+    for (const auto &part : customParts) {
+        QDomDocument sources;
+        if (!readXml(sources, parts.value(part).readAll()))
+            continue;
+        auto style = CitationStyle::APA;
+        if (readCitationSources(sources, style, citations) && bibliographyPart.isEmpty()) {
+            bibliographyPart = part;
+            model.settings.citationStyle = style;
+        }
+    }
+    QDomDocument commentXml;
+    if (readXml(commentXml, parts.value(relationship(mainPart, u"comments"_s)).readAll())) {
+        for (auto note = commentXml.documentElement().firstChildElement(); !note.isNull(); note = note.nextSiblingElement()) {
+            if (!isWord(note, u"comment"))
+                continue;
+            const int id = integer(note, u"id", -1);
+            if (id < 0)
+                continue;
+            QStringList lines;
+            for (auto paragraph = note.firstChildElement(); !paragraph.isNull(); paragraph = paragraph.nextSiblingElement()) {
+                QString line;
+                for (const auto &run : readDisplayRuns(paragraph, styleReader, {}))
+                    line += run.text;
+                lines.append(line);
+            }
+            comments.insert(id, {lines.join(u'\n'), attr(note, u"author"), attr(note, u"date")});
+        }
+    }
+    const auto imageCache = DrawingImage::createCache();
+    QHash<QString, DrawingImage> images;
     const auto imageLoader = [&](const QString &source) -> ImageLoader {
-        return [&, source](const QString &id) {
+        return [&, source](const QString &id) -> DrawingImage {
             if (id.isEmpty())
-                return QImage{};
+                return {};
             const auto part = relationship(source, u"image"_s, id);
             if (part.isEmpty())
-                return QImage{};
+                return {};
             auto image = images.constFind(part);
-            if (image == images.cend())
-                image = images.insert(part, QImage::fromData(parts.value(part)));
+            if (image == images.cend()) {
+                const auto asset = parts.value(part);
+                image = images.insert(part, DrawingImage::fromEncoded([asset] { return asset.readAll(); }, imageCache));
+            }
             return image.value();
         };
     };
-    Styles styleReader(styles);
     styleReader.loadImage = imageLoader(mainPart);
     QHash<QString, QString> hyperlinks;
     const auto relPart = QFileInfo(mainPart).path() + u"/_rels/"_s + QFileInfo(mainPart).fileName() + u".rels"_s;
     QDomDocument relationships;
-    if (readXml(relationships, parts.value(QDir::cleanPath(relPart)))) {
+    if (readXml(relationships, parts.value(QDir::cleanPath(relPart)).readAll())) {
         for (auto rel = relationships.documentElement().firstChildElement(); !rel.isNull(); rel = rel.nextSiblingElement()) {
             if (rel.attribute(u"TargetMode"_s) == u"External" && rel.attribute(u"Type"_s).endsWith(u"/hyperlink"))
                 hyperlinks.insert(rel.attribute(u"Id"_s), rel.attribute(u"Target"_s));
@@ -505,12 +603,13 @@ void DocxFile::Data::readModel()
     styleReader.loadLink = [&hyperlinks](const QString &id) { return hyperlinks.value(id); };
     model.styles = styleReader.model;
     QDomDocument numbering;
-    if (readXml(numbering, parts.value(relationship(mainPart, u"numbering"_s))))
+    if (readXml(numbering, parts.value(relationship(mainPart, u"numbering"_s)).readAll()))
         model.numbering = readNumbering(numbering);
     model.body.partName = mainPart;
     QDomDocument settings;
-    readXml(settings, parts.value(relationship(mainPart, u"settings"_s)));
+    readXml(settings, parts.value(relationship(mainPart, u"settings"_s)).readAll());
     const auto preferences = settings.documentElement();
+    model.settings.trackingRevisions = savedTracking = enabled(child(preferences, u"trackRevisions"));
     const int tabStop = integer(child(preferences, u"defaultTabStop"), u"val", 720);
     model.settings.defaultTabStop = (tabStop > 0 ? qMin(tabStop, 14400) : 720) * Twip;
     auto percent = attr(child(preferences, u"zoom"), u"percent");
@@ -533,7 +632,7 @@ void DocxFile::Data::readModel()
                 auto bandStyles = styleReader;
                 bandStyles.loadImage = imageLoader(part);
                 bandStyles.loadLink = {};
-                bandsByPart.insert(part, readPageBand(parts.value(part), part,
+                bandsByPart.insert(part, readPageBand(parts.value(part).readAll(), part,
                                                       header ? StoryKind::Header : StoryKind::Footer, bandStyles));
             }
             const auto slot = attr(reference, u"type");
@@ -544,6 +643,7 @@ void DocxFile::Data::readModel()
         model.sections.append(std::move(section));
     };
 
+    std::optional<ReferenceSection> generatedSection;
     for (auto item = body.firstChildElement(); !item.isNull(); item = item.nextSiblingElement()) {
         if (isWord(item, u"sectPr"))
             continue;
@@ -568,8 +668,34 @@ void DocxFile::Data::readModel()
         const bool pageBreak = isParagraph && containsPageBreak(item);
         if (pageBreak)
             paragraph.format.setPageBreakPolicy(paragraph.format.pageBreakPolicy() | QTextFormat::PageBreak_AlwaysAfter);
-        const bool simple = isParagraph && simpleParagraph(item, styleReader);
+        const bool startsReference = isParagraph && !generatedSection
+            && bool(generatedSection = referenceSection(item, styleReader));
+        const bool endsReference = generatedSection && generatedSection->last == item;
+        if (generatedSection) {
+            paragraph.format.setProperty(Reference::GroupKind, int(generatedSection->kind));
+            if (startsReference)
+                paragraph.format.setProperty(Reference::GroupStart, generatedSection->instruction);
+            if (endsReference)
+                paragraph.format.setProperty(Reference::GroupEnd, true);
+        }
+        const bool simple = isParagraph && (generatedSection || simpleParagraph(item, styleReader));
+        if (endsReference)
+            generatedSection.reset();
         if (simple) {
+            for (auto marker = item.firstChildElement(); !marker.isNull(); marker = marker.nextSiblingElement()) {
+                if (!isWord(marker, u"bookmarkStart"))
+                    continue;
+                const auto name = attr(marker, u"name");
+                if (!name.isEmpty() && !name.startsWith(CoverPage::BookmarkPrefix)
+                    && !paragraph.format.hasProperty(Reference::Bookmark))
+                    paragraph.format.setProperty(Reference::Bookmark, name);
+                if (QStringView(name).startsWith(CoverPage::BookmarkPrefix)) {
+                    const auto cover = name.mid(CoverPage::BookmarkPrefix.size());
+                    if (CoverPage::find(cover.section(u'_', 0, 0)))
+                        paragraph.format.setProperty(DocumentBlock::CoverPage, cover.section(u'_', 0, 1));
+                    break;
+                }
+            }
             paragraph.runs = readEditableRuns(item, styleReader, paragraph.textFormat, runs);
         } else {
             auto display = isParagraph ? readDisplayRuns(item, styleReader, paragraph.textFormat) : QList<Run>{};
@@ -593,7 +719,7 @@ void DocxFile::Data::readModel()
         } else {
             ++protectedCount;
             blocks[paragraph.sourceIndex].protectedContent = true;
-            blocks[paragraph.sourceIndex].protectedCharacters = countProtectedCharacters(item);
+            blocks[paragraph.sourceIndex].protectedStatistics = protectedStatistics(item);
             const auto kind = isTable ? ProtectedBlockKind::Table
                 : paragraph.endsSection ? ProtectedBlockKind::SectionEnd : ProtectedBlockKind::Unsupported;
             auto previewTable = table.isEmpty() ? nullptr : std::make_shared<const Table>(std::move(table));
@@ -601,6 +727,21 @@ void DocxFile::Data::readModel()
         }
     }
     addSection(child(body, u"sectPr"));
+    for (qsizetype i = 0; i < blocks.size(); ++i) {
+        const auto node = blocks.at(i).element;
+        for (auto marker = node.firstChildElement(); !marker.isNull(); marker = marker.nextSiblingElement()) {
+            if (isWord(marker, u"bookmarkStart"))
+                bookmarks.insert(attr(marker, u"name"), int(i));
+        }
+    }
+    for (const auto &run : runs) {
+        for (const auto &id : run.format.property(DocumentBlock::CommentIds).toStringList())
+            bodyCommentIds.insert(id.toInt());
+    }
+    // The package already owns the original XML bytes. Keep source locations
+    // and editing snapshots until a save needs the tree again.
+    if (bodySources.detach(blocks, runs, editableTables))
+        document.clear();
 }
 
 void DocxFile::populate(QTextDocument &document)
@@ -623,11 +764,9 @@ static QDomElement addWordValue(QDomDocument &xml, QDomElement &parent, QStringV
     return element;
 }
 
-static QString ensureDocumentPart(ZipPackage &parts, const QString &source, const QString &type, bool strict)
+static std::pair<QString, QString> createDocumentPart(DocxPackage &parts, const QString &source, const QString &type,
+                                                       bool strict, const QString &contentType = {})
 {
-    const auto existing = readRelationships(parts, source).find(type);
-    if (!existing.isEmpty())
-        return existing;
     const qsizetype slash = source.lastIndexOf(u'/');
     const auto base = source.left(slash + 1);
     QString target = type + u".xml"_s;
@@ -636,7 +775,7 @@ static QString ensureDocumentPart(ZipPackage &parts, const QString &source, cons
     const auto path = base + target;
     const auto relsPath = base + u"_rels/"_s + source.mid(slash + 1) + u".rels"_s;
     QDomDocument rels;
-    if (!readXml(rels, parts.value(relsPath)))
+    if (!readXml(rels, parts.value(relsPath).readAll()))
         rels.appendChild(rels.createElementNS(PackageRelsNs, u"Relationships"_s));
     auto root = rels.documentElement();
     QSet<QString> ids;
@@ -654,16 +793,23 @@ static QString ensureDocumentPart(ZipPackage &parts, const QString &source, cons
     parts.insert(relsPath, rels.toByteArray(-1));
 
     QDomDocument types;
-    if (!readXml(types, parts.value(u"[Content_Types].xml"_s)))
+    if (!readXml(types, parts.value(u"[Content_Types].xml"_s).readAll()))
         readXml(types, DefaultContentTypes);
     auto typesRoot = types.documentElement();
     auto content = types.createElementNS(elementNamespace(typesRoot), u"Override"_s);
     content.setAttribute(u"PartName"_s, u"/"_s + path);
     content.setAttribute(u"ContentType"_s,
-                         u"application/vnd.openxmlformats-officedocument.wordprocessingml."_s + type + u"+xml"_s);
+                         contentType.isEmpty() ? u"application/vnd.openxmlformats-officedocument.wordprocessingml."_s + type + u"+xml"_s
+                                               : contentType);
     typesRoot.appendChild(content);
     parts.insert(u"[Content_Types].xml"_s, types.toByteArray(-1));
-    return path;
+    return {path, id};
+}
+
+static QString ensureDocumentPart(DocxPackage &parts, const QString &source, const QString &type, bool strict)
+{
+    const auto existing = readRelationships(parts, source).find(type);
+    return existing.isEmpty() ? createDocumentPart(parts, source, type, strict).first : existing;
 }
 
 static QDomDocument readOrCreatePart(const QByteArray &bytes, const QString &ns, const QString &tag)
@@ -672,6 +818,241 @@ static QDomDocument readOrCreatePart(const QByteArray &bytes, const QString &ns,
     if (!readXml(xml, bytes))
         xml.appendChild(xml.createElementNS(ns, u"w:"_s + tag));
     return xml;
+}
+
+int DocxFile::bookmarkSource(const QString &name) const
+{
+    return m_data->bookmarks.value(name, -1);
+}
+
+QMap<int, QString> DocxFile::notes(NoteKind kind) const
+{
+    return m_data->notes.at(int(kind));
+}
+
+int DocxFile::createNote(NoteKind kind, const QString &text)
+{
+    auto &data = *m_data;
+    if (data.hasSignatures || text.trimmed().isEmpty())
+        return -1;
+    auto &notes = data.notes.at(int(kind));
+    const int last = notes.isEmpty() ? 0 : notes.lastKey();
+    if (last == std::numeric_limits<int>::max())
+        return -1;
+    const int id = last + 1;
+    notes.insert(id, text.trimmed());
+    data.addedNotes.at(int(kind)).insert(id);
+    return id;
+}
+
+const QList<CitationSource> &DocxFile::citationSources() const
+{
+    return m_data->citations;
+}
+
+QString DocxFile::addCitationSource(CitationSource source)
+{
+    auto &data = *m_data;
+    source.title = source.title.trimmed();
+    if (data.hasSignatures || source.title.isEmpty())
+        return {};
+    int id = int(data.citations.size()) + 1;
+    do {
+        source.tag = u"Ref%1"_s.arg(id++);
+    } while (std::ranges::find(data.citations, source.tag, &CitationSource::tag) != data.citations.end());
+    if (source.type != u"JournalArticle" && source.type != u"InternetSite")
+        source.type = u"Book"_s;
+    data.citations.append(source);
+    data.addedCitations.append(source);
+    return source.tag;
+}
+
+int DocxFile::createComment(const QString &text)
+{
+    auto &data = *m_data;
+    if (data.hasSignatures || text.trimmed().isEmpty())
+        return -1;
+    const int last = data.comments.isEmpty() ? -1 : data.comments.lastKey();
+    if (last == std::numeric_limits<int>::max())
+        return -1;
+    const int id = last + 1;
+    data.comments.insert(id, {text, u"HumpWord"_s, QDateTime::currentDateTimeUtc().toString(Qt::ISODate)});
+    data.newComments.insert(id);
+    return id;
+}
+
+QMap<int, QString> DocxFile::comments() const
+{
+    QMap<int, QString> result;
+    for (auto it = m_data->comments.cbegin(); it != m_data->comments.cend(); ++it)
+        result.insert(it.key(), it.value().text);
+    return result;
+}
+
+QMap<int, DocumentComment> DocxFile::commentRecords() const
+{
+    return m_data->comments;
+}
+
+bool DocxFile::isOriginallyUnlocatedComment(int id) const
+{
+    return !m_data->bodyCommentIds.contains(id) && !m_data->newComments.contains(id);
+}
+
+bool DocxFile::trackingRevisions() const { return m_data->model.settings.trackingRevisions; }
+bool DocxFile::hasRevisionMarks() const { return m_data->nextRevisionId > 0; }
+int DocxFile::reviewRevision() const { return m_data->reviewRevision; }
+bool DocxFile::hasReviewChanges() const { return trackingRevisions() != m_data->savedTracking; }
+void DocxFile::markReviewSaved() { m_data->savedTracking = trackingRevisions(); }
+
+RevisionMark DocxFile::createRevision(RevisionKind kind)
+{
+    auto &data = *m_data;
+    return {QString::number(data.nextRevisionId++), u"HumpWord"_s,
+            QDateTime::currentDateTimeUtc().toString(Qt::ISODate), kind};
+}
+
+bool DocxFile::setTrackingRevisions(bool track)
+{
+    auto &data = *m_data;
+    if (track == trackingRevisions())
+        return true;
+    if (data.hasSignatures)
+        return false;
+    QDomDocument body = data.document;
+    if (body.isNull() && !readXml(body, data.parts.value(data.mainPart).readAll()))
+        return false;
+    const auto ns = elementNamespace(body.documentElement());
+    auto parts = data.parts;
+    const auto part = ensureDocumentPart(parts, data.mainPart, u"settings"_s, ns == StrictWordNs);
+    QDomDocument settings;
+    if (parts.contains(part)) {
+        if (!readXml(settings, parts.value(part).readAll()) || !isWord(settings.documentElement(), u"settings"))
+            return false;
+    } else {
+        settings = readOrCreatePart({}, ns, u"settings"_s);
+    }
+    auto root = settings.documentElement();
+    auto element = child(root, u"trackRevisions");
+    if (track) {
+        if (element.isNull()) {
+            element = createWord(settings, u"trackRevisions");
+            // Settings is an ordered sequence. The preceding revision option is revisionView.
+            const QStringView preceding = u"|writeProtection|view|zoom|removePersonalInformation|removeDateAndTime|"
+                u"doNotDisplayPageBoundaries|displayBackgroundShape|printPostScriptOverText|printFractionalCharacterWidth|"
+                u"printFormsData|embedTrueTypeFonts|embedSystemFonts|saveSubsetFonts|saveFormsData|mirrorMargins|"
+                u"alignBordersAndEdges|bordersDoNotSurroundHeader|bordersDoNotSurroundFooter|gutterAtTop|hideSpellingErrors|"
+                u"hideGrammaticalErrors|activeWritingStyle|proofState|formsDesign|attachedTemplate|linkStyles|"
+                u"stylePaneFormatFilter|stylePaneSortMethod|documentType|mailMerge|revisionView|";
+            auto before = root.firstChildElement();
+            while (!before.isNull() && preceding.contains(u'|' + localName(before.tagName()).toString() + u'|'))
+                before = before.nextSiblingElement();
+            if (before.isNull())
+                root.appendChild(element);
+            else
+                root.insertBefore(element, before);
+        }
+        setAttr(element, u"val", u"1"_s);
+    } else if (!element.isNull()) {
+        root.removeChild(element);
+    }
+    parts.insert(part, settings.toByteArray(-1));
+    data.parts = std::move(parts);
+    data.model.settings.trackingRevisions = track;
+    ++data.reviewRevision;
+    return true;
+}
+
+QString DocxFile::ensurePageBand(int sectionIndex, HeaderFooterType type, bool header)
+{
+    auto &data = *m_data;
+    if (data.hasSignatures || sectionIndex < 0 || sectionIndex >= data.model.sections.size())
+        return {};
+    const int slot = int(type);
+    const auto bandsFor = [header](PageSection &section) -> auto & { return header ? section.headers : section.footers; };
+    if (const auto &existing = bandsFor(data.model.sections[sectionIndex])[slot])
+        return existing->partName;
+
+    QDomDocument source;
+    if (!readXml(source, data.parts.value(data.mainPart).readAll()))
+        return {};
+    const auto ns = elementNamespace(source.documentElement());
+    auto output = data.parts;
+    const auto [part, id] = createDocumentPart(output, data.mainPart, header ? u"header"_s : u"footer"_s, ns == StrictWordNs);
+    auto xml = readOrCreatePart({}, ns, header ? u"hdr"_s : u"ftr"_s);
+    xml.documentElement().appendChild(createWord(xml, u"p"));
+    const auto bytes = xml.toByteArray(-1);
+    const auto band = readPageBand(bytes, part, header ? StoryKind::Header : StoryKind::Footer, Styles(data.styles));
+    if (!band)
+        return {};
+    output.insert(part, bytes);
+    data.parts = std::move(output);
+    for (int i = sectionIndex; i < data.model.sections.size(); ++i) {
+        auto &current = bandsFor(data.model.sections[i])[slot];
+        if (current)
+            break;
+        current = band;
+    }
+    data.newBandReferences.append({sectionIndex, header, slot, id});
+    data.bandsModified = true;
+    ++data.bandRevision;
+    return part;
+}
+
+bool DocxFile::insertPageNumber(int section, HeaderFooterType type, bool header)
+{
+    const auto part = ensurePageBand(section, type, header);
+    if (part.isEmpty())
+        return false;
+    auto &data = *m_data;
+    const auto &sectionModel = data.model.sections.at(section);
+    const auto &band = (header ? sectionModel.headers : sectionModel.footers)[int(type)];
+    for (const auto &block : band->blocks) {
+        if (const auto *paragraph = std::get_if<Paragraph>(&block);
+            paragraph && std::ranges::any_of(paragraph->runs, [](const Run &run) { return run.field == PageField::Page; }))
+            return true;
+    }
+    QDomDocument xml;
+    if (!readXml(xml, data.parts.value(part).readAll()))
+        return false;
+    auto paragraph = createWord(xml, u"p");
+    auto properties = createWord(xml, u"pPr");
+    addWordValue(xml, properties, u"jc", u"center"_s);
+    paragraph.appendChild(properties);
+    auto field = createWord(xml, u"fldSimple");
+    setAttr(field, u"instr", u" PAGE "_s);
+    auto run = createWord(xml, u"r");
+    auto text = createWord(xml, u"t");
+    text.appendChild(xml.createTextNode(u"1"_s));
+    run.appendChild(text);
+    field.appendChild(run);
+    paragraph.appendChild(field);
+    auto root = xml.documentElement();
+    const auto first = root.firstChildElement();
+    const bool replaceEmpty = first == root.lastChildElement() && isWord(first, u"p") && first.firstChildElement().isNull();
+    if (replaceEmpty)
+        root.replaceChild(paragraph, first);
+    else
+        root.appendChild(paragraph);
+    const auto bytes = xml.toByteArray(-1);
+    auto replacement = std::make_shared<Story>(*band);
+    if (replaceEmpty && !replacement->blocks.isEmpty())
+        replacement->blocks.removeLast();
+    const Styles styles(data.styles);
+    Paragraph pageNumber;
+    readParagraphStyle(styles, properties, pageNumber);
+    pageNumber.runs = readDisplayRuns(paragraph, styles, pageNumber.textFormat);
+    replacement->blocks.append(std::move(pageNumber));
+    for (auto &settings : data.model.sections) {
+        for (auto &entry : header ? settings.headers : settings.footers) {
+            if (entry && entry->partName == part)
+                entry = replacement;
+        }
+    }
+    data.parts.insert(part, bytes);
+    data.bandsModified = true;
+    ++data.bandRevision;
+    return true;
 }
 
 Paragraph DocxFile::galleryStyle(const GalleryStyle &preset)
@@ -837,10 +1218,22 @@ bool DocxFile::save(const QString &path, const QTextDocument &document, QString 
         error = u"文档中包含当前版本无法保存的内容。"_s;
         return false;
     }
-    QDomDocument xml = data.document.cloneNode(true).toDocument();
+    auto original = data.document;
+    auto blocks = data.blocks;
+    auto runs = data.runs;
+    auto tables = data.editableTables;
+    if (original.isNull()) {
+        if (!readXml(original, data.parts.value(data.mainPart).readAll())
+            || !data.bodySources.restore(child(original.documentElement(), u"body"), blocks, runs, tables)) {
+            error = u"无法恢复 DOCX 正文来源。"_s;
+            return false;
+        }
+    }
+
+    QDomDocument xml = original.cloneNode(true).toDocument();
     auto body = child(xml.documentElement(), u"body");
     const auto section = child(body, u"sectPr");
-    auto expected = child(data.document.documentElement(), u"body").firstChildElement();
+    auto expected = child(original.documentElement(), u"body").firstChildElement();
     for (auto item = body.firstChildElement(); !item.isNull();) {
         const auto next = item.nextSiblingElement();
         if (item != section)
@@ -849,11 +1242,46 @@ bool DocxFile::save(const QString &path, const QTextDocument &document, QString 
     }
     QSet<int> used;
     qsizetype restoredProtected = 0;
-    ZipPackage output = data.parts;
-    PictureWriter pictures(output, data.mainPart, data.document);
+    DocxPackage output = data.parts;
+    PictureWriter pictures(output, data.mainPart, original);
+    qint64 bookmarkId = -1;
+    const auto markCover = [&](const Paragraph &paragraph, QDomElement result) {
+        const auto cover = paragraph.format.stringProperty(DocumentBlock::CoverPage);
+        if (cover.isEmpty() || result.isNull())
+            return result;
+        for (auto node = result.firstChildElement(); !node.isNull(); node = node.nextSiblingElement()) {
+            if (isWord(node, u"bookmarkStart") && QStringView(attr(node, u"name")).startsWith(CoverPage::BookmarkPrefix))
+                return result;
+        }
+        if (bookmarkId < 0) {
+            bookmarkId = 0;
+            QList<QDomElement> pending{original.documentElement()};
+            while (!pending.isEmpty()) {
+                const auto node = pending.takeLast();
+                if (isWord(node, u"bookmarkStart"))
+                    bookmarkId = qMax(bookmarkId, attr(node, u"id").toLongLong());
+                for (auto next = node.firstChildElement(); !next.isNull(); next = next.nextSiblingElement())
+                    pending.append(next);
+            }
+        }
+        auto start = createWord(xml, u"bookmarkStart");
+        auto end = createWord(xml, u"bookmarkEnd");
+        const auto id = QString::number(++bookmarkId);
+        setAttr(start, u"id", id);
+        setAttr(end, u"id", id);
+        setAttr(start, u"name", CoverPage::BookmarkPrefix.toString() + cover + u'_' + id);
+        const auto first = result.firstChildElement();
+        if (isWord(first, u"pPr"))
+            result.insertAfter(start, first);
+        else
+            result.insertBefore(start, result.firstChild());
+        result.appendChild(end);
+        return result;
+    };
+    QSet<int> rewrittenComments;
     const auto writeBlock = [&](const Paragraph &paragraph) -> WrittenBlock {
         const int index = paragraph.sourceIndex;
-        const auto *source = index >= 0 && index < data.blocks.size() ? &data.blocks.at(index) : nullptr;
+        const auto *source = index >= 0 && index < blocks.size() ? &std::as_const(blocks).at(index) : nullptr;
         const bool firstUse = source && !used.contains(index);
         const bool unchanged = firstUse && source->snapshot.format == paragraph.format
             && source->snapshot.runs == paragraph.runs && source->snapshot.styleId == paragraph.styleId
@@ -867,7 +1295,11 @@ bool DocxFile::save(const QString &path, const QTextDocument &document, QString 
             used.insert(index);
         if (unchanged)
             return {xml.importNode(source->element, true).toElement(), source->element};
-        return {writeParagraph(xml, paragraph, source, firstUse, data.runs, pictures), {}};
+        for (const auto &run : paragraph.runs) {
+            for (const auto &id : run.format.property(DocumentBlock::CommentIds).toStringList())
+                rewrittenComments.insert(id.toInt());
+        }
+        return {markCover(paragraph, writeParagraph(xml, paragraph, source, firstUse, runs, pictures)), {}};
     };
     qsizetype sectionIndex = 0;
     bool unchanged = true;
@@ -876,7 +1308,7 @@ bool DocxFile::save(const QString &path, const QTextDocument &document, QString 
         if (const auto *table = std::get_if<std::shared_ptr<const Table>>(&block)) {
             const auto &geometry = data.model.sections.at(sectionIndex);
             const auto margins = geometry.layoutMargins();
-            written = writeTable(xml, **table, data.editableTables, geometry.paper.width() - margins.left() - margins.right(),
+            written = writeTable(xml, **table, tables, geometry.paper.width() - margins.left() - margins.right(),
                                  writeBlock);
             if (written.element.isNull()) {
                 error = pictures.error().isEmpty() ? u"无法保存当前表格的结构。"_s : pictures.error();
@@ -905,25 +1337,175 @@ bool DocxFile::save(const QString &path, const QTextDocument &document, QString 
         error = u"已取消保存，避免丢失当前版本只能预览的 DOCX 内容。"_s;
         return false;
     }
-    if (unchanged && (expected.isNull() || isWord(expected, u"sectPr")))
+    const auto citationStyle = CitationStyle(document.rootFrame()->frameFormat().intProperty(Reference::BibliographyStyle));
+    const bool writeBibliography = citationStyle != data.model.settings.citationStyle || !data.addedCitations.isEmpty();
+    if (unchanged && !writeBibliography && data.newBandReferences.isEmpty() && (expected.isNull() || isWord(expected, u"sectPr")))
         return writeZip(path, data.parts, error);
     if (data.hasSignatures) {
         error = u"此文档含数字签名。修改后保存会使签名失效。"_s;
         return false;
     }
-    pictures.finish();
+    if (!data.newBandReferences.isEmpty()) {
+        QList<QDomElement> sections;
+        for (auto block = body.firstChildElement(); !block.isNull(); block = block.nextSiblingElement()) {
+            const auto section = child(child(block, u"pPr"), u"sectPr");
+            if (!section.isNull())
+                sections.append(section);
+        }
+        auto last = child(body, u"sectPr");
+        if (last.isNull()) {
+            last = createWord(xml, u"sectPr");
+            body.appendChild(last);
+        }
+        sections.append(last);
+        const auto ns = elementNamespace(xml.documentElement());
+        const auto relationships = ns == StrictWordNs ? u"http://purl.oclc.org/ooxml/officeDocument/relationships"_s
+            : u"http://schemas.openxmlformats.org/officeDocument/2006/relationships"_s;
+        const QString slotNames[] = {u"default"_s, u"first"_s, u"even"_s};
+        for (const auto &band : data.newBandReferences) {
+            auto target = sections.value(band.section);
+            if (target.isNull()) {
+                error = u"无法定位要保存的页眉或页脚。"_s;
+                return false;
+            }
+            auto reference = createWord(xml, band.header ? u"headerReference" : u"footerReference");
+            setAttr(reference, u"type", slotNames[band.slot]);
+            reference.setAttribute(u"xmlns:r"_s, relationships);
+            reference.setAttribute(u"r:id"_s, band.id);
+            auto next = target.firstChildElement();
+            while (isWord(next, u"headerReference") || (!band.header && isWord(next, u"footerReference")))
+                next = next.nextSiblingElement();
+            if (next.isNull())
+                target.appendChild(reference);
+            else
+                target.insertBefore(reference, next);
+        }
+    }
+    pictures.finish(xml);
     const auto ns = elementNamespace(xml.documentElement());
+    if (!rewrittenComments.isEmpty() || !data.bodyCommentIds.isEmpty()) {
+        struct Markers { QList<QDomElement> starts, ends, references; };
+        QMap<int, Markers> markers;
+        QSet<int> referencedComments;
+        visitElements(body, [&](const QDomElement &node) {
+            if (!isWord(node, u"commentRangeStart") && !isWord(node, u"commentRangeEnd")
+                && !isWord(node, u"commentReference"))
+                return;
+            const int id = integer(node, u"id", -1);
+            if (isWord(node, u"commentReference"))
+                referencedComments.insert(id);
+            if (!rewrittenComments.contains(id))
+                return;
+            if (isWord(node, u"commentRangeStart"))
+                markers[id].starts.append(node);
+            else if (isWord(node, u"commentRangeEnd"))
+                markers[id].ends.append(node);
+            else
+                markers[id].references.append(node.parentNode().toElement());
+        });
+        QDomDocument notes;
+        QString notePart;
+        const auto removed = data.bodyCommentIds - referencedComments;
+        if (!removed.isEmpty()) {
+            notePart = readRelationships(output, data.mainPart).find(u"comments"_s);
+            if (!notePart.isEmpty()) {
+                notes = readOrCreatePart(output.value(notePart).readAll(), ns, u"comments"_s);
+                auto root = notes.documentElement();
+                for (auto note = root.firstChildElement(); !note.isNull();) {
+                    const auto next = note.nextSiblingElement();
+                    if (isWord(note, u"comment") && removed.contains(integer(note, u"id", -1)))
+                        root.removeChild(note);
+                    note = next;
+                }
+            }
+        }
+        for (auto it = markers.cbegin(); it != markers.cend(); ++it) {
+            const auto id = it.key();
+            const auto &entry = it.value();
+            // Splitting a paragraph or formatting a fragment can divide one annotation into runs.
+            // Keep one pair surrounding the complete range in the resulting DOCX.
+            for (qsizetype i = 1; i < entry.starts.size(); ++i)
+                entry.starts.at(i).parentNode().removeChild(entry.starts.at(i));
+            for (const auto *list : {&entry.ends, &entry.references}) {
+                for (qsizetype i = 0; i + 1 < list->size(); ++i)
+                    list->at(i).parentNode().removeChild(list->at(i));
+            }
+            if (entry.references.isEmpty() || !data.newComments.contains(id))
+                continue;
+            if (notePart.isEmpty()) {
+                notePart = ensureDocumentPart(output, data.mainPart, u"comments"_s, ns == StrictWordNs);
+                notes = readOrCreatePart(output.value(notePart).readAll(), ns, u"comments"_s);
+            }
+            auto comment = createWord(notes, u"comment");
+            setAttr(comment, u"id", QString::number(id));
+            const auto &note = data.comments[id];
+            setAttr(comment, u"author", note.author);
+            setAttr(comment, u"date", note.date);
+            for (const auto &line : note.text.split(u'\n')) {
+                auto paragraph = createWord(notes, u"p");
+                auto run = createWord(notes, u"r");
+                auto text = createWord(notes, u"t");
+                text.setAttribute(u"xml:space"_s, u"preserve"_s);
+                text.appendChild(notes.createTextNode(line));
+                run.appendChild(text);
+                paragraph.appendChild(run);
+                comment.appendChild(paragraph);
+            }
+            notes.documentElement().appendChild(comment);
+        }
+        if (!notePart.isEmpty())
+            output.insert(notePart, notes.toByteArray(-1));
+    }
     if (!data.addedStyles.isEmpty()) {
         const auto part = ensureDocumentPart(output, data.mainPart, u"styles"_s, ns == StrictWordNs);
-        auto styles = readOrCreatePart(output.value(part), ns, u"styles"_s);
+        auto styles = readOrCreatePart(output.value(part).readAll(), ns, u"styles"_s);
         writeGeneratedStyles(styles, data.addedStyles, pictures);
         output.insert(part, styles.toByteArray(-1));
     }
     if (!data.addedNumbering.isEmpty()) {
         const auto part = ensureDocumentPart(output, data.mainPart, u"numbering"_s, ns == StrictWordNs);
-        auto numbering = readOrCreatePart(output.value(part), ns, u"numbering"_s);
+        auto numbering = readOrCreatePart(output.value(part).readAll(), ns, u"numbering"_s);
         writeGeneratedNumbering(numbering, data.model.numbering, data.addedNumbering);
         output.insert(part, numbering.toByteArray(-1));
+    }
+    for (const auto kind : {NoteKind::Footnote, NoteKind::Endnote}) {
+        const auto &added = data.addedNotes.at(int(kind));
+        if (added.isEmpty())
+            continue;
+        QSet<int> referenced;
+        const auto reference = noteTag(kind).toString() + u"Reference";
+        visitElements(body, [&](const QDomElement &node) {
+            if (isWord(node, reference)) {
+                const int id = integer(node, u"id", -1);
+                if (added.contains(id))
+                    referenced.insert(id);
+            }
+        });
+        if (referenced.isEmpty())
+            continue;
+        const auto type = notePartType(kind);
+        const auto part = ensureDocumentPart(output, data.mainPart, type, ns == StrictWordNs);
+        auto notes = readOrCreatePart(output.value(part).readAll(), ns, type);
+        auto ids = referenced.values();
+        std::ranges::sort(ids);
+        for (const int id : ids)
+            appendNote(notes, kind, id, data.notes.at(int(kind)).value(id));
+        output.insert(part, notes.toByteArray(-1));
+    }
+    if (writeBibliography) {
+        auto part = data.bibliographyPart;
+        QDomDocument sources;
+        if (part.isEmpty()) {
+            const bool strict = ns == StrictWordNs;
+            part = createDocumentPart(output, data.mainPart, u"customXml"_s, strict, u"application/xml"_s).first;
+            const auto props = createDocumentPart(output, part, u"customXmlProps"_s, strict,
+                u"application/vnd.openxmlformats-officedocument.customXmlProperties+xml"_s).first;
+            output.insert(props, citationProperties());
+        } else {
+            readXml(sources, output.value(part).readAll());
+        }
+        writeCitationSources(sources, citationStyle, data.addedCitations);
+        output.insert(part, sources.toByteArray(-1));
     }
     output.insert(story->partName, xml.toByteArray(-1));
     return writeZip(path, output, error);
@@ -939,24 +1521,72 @@ qsizetype DocxFile::bodyCharacterCount(const QTextDocument &document) const
             const int source = format.hasProperty(DocumentAdapter::SourceBlock)
                 ? format.intProperty(DocumentAdapter::SourceBlock) : -1;
             if (source >= 0 && source < sources.size() && sources.at(source).protectedContent) {
-                count += sources.at(source).protectedCharacters;
+                count += sources.at(source).protectedStatistics.characters;
                 continue;
             }
         }
         const auto text = block.text();
-        count += countTextCharacters(text);
-        if (!text.contains(QChar::ObjectReplacementCharacter))
+        if (!hasRevisionMarks())
+            count += countTextCharacters(text);
+        if (!hasRevisionMarks() && !text.contains(QChar::ObjectReplacementCharacter))
             continue;
         for (auto item = block.begin(); !item.atEnd(); ++item) {
             const auto fragment = item.fragment();
-            const auto picture = PictureObject::fromFormat(fragment.charFormat());
+            const auto format = fragment.charFormat();
+            if (RevisionMark::from(format).isDeletion())
+                continue;
+            if (hasRevisionMarks())
+                count += countTextCharacters(fragment.text());
+            const auto picture = PictureObject::fromFormat(format);
             if (picture && picture->shape && picture->shape->text) {
-                count += fragment.text().count(QChar::ObjectReplacementCharacter)
-                    * countTextCharacters(picture->shape->text->text);
+                qsizetype shapeCount = 0;
+                for (const auto &paragraph : picture->shape->text->paragraphs)
+                    for (const auto &run : paragraph.runs)
+                        if (!RevisionMark::from(run.format).isDeletion())
+                            shapeCount += countTextCharacters(run.text);
+                count += fragment.text().count(QChar::ObjectReplacementCharacter) * shapeCount;
             }
         }
     }
     return count;
+}
+
+DocumentStatistics DocxFile::bodyStatistics(const QTextDocument &document) const
+{
+    DocumentStatistics stats;
+    const auto &sources = m_data->blocks;
+    for (auto block = document.begin(); block.isValid(); block = block.next()) {
+        const auto format = block.blockFormat();
+        if (block.text().isEmpty() && format.boolProperty(DocumentBlock::TableSeparator))
+            continue;
+        if (DocumentBlock::isProtected(block) && format.hasProperty(DocumentAdapter::SourceBlock)) {
+            const int source = format.intProperty(DocumentAdapter::SourceBlock);
+            if (source >= 0 && source < sources.size() && sources.at(source).protectedContent) {
+                stats += sources.at(source).protectedStatistics;
+                continue;
+            }
+        }
+        QString text;
+        for (auto item = block.begin(); !item.atEnd(); ++item) {
+            const auto fragment = item.fragment();
+            if (RevisionMark::from(fragment.charFormat()).isDeletion())
+                continue;
+            const auto picture = PictureObject::fromFormat(fragment.charFormat());
+            if (picture && picture->shape && picture->shape->text) {
+                for (const auto &paragraph : picture->shape->text->paragraphs) {
+                    QString shapeText;
+                    for (const auto &run : paragraph.runs)
+                        if (!RevisionMark::from(run.format).isDeletion())
+                            shapeText += run.text;
+                    stats.addParagraph(shapeText);
+                }
+            } else {
+                text += fragment.text();
+            }
+        }
+        stats.addParagraph(text);
+    }
+    return stats;
 }
 
 QString DocxFile::previewNotice() const

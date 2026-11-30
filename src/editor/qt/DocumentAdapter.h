@@ -21,7 +21,7 @@ QList<Table> populate(const Document &model, QTextDocument &document);
 Paragraph captureParagraph(const QTextBlock &block);
 std::optional<Story> captureBody(const QTextDocument &document, const QList<Table> &previews, const QString &partName);
 Story captureSelection(const QTextDocument &document, int first, int last,
-                       const QTextTable *table = nullptr, QRect cells = {});
+                       const QTextTable *table, QRect cells, bool &removedDeletedText);
 void populateFragment(QTextDocument &document, const Story &story);
 
 }

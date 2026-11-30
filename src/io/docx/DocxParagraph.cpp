@@ -1,4 +1,6 @@
 #include "io/docx/DocxParagraph.h"
+#include "io/docx/reference/DocxReferences.h"
+#include "model/review/Revision.h"
 #include "io/docx/DocxXml.h"
 #include "editor/qt/DocumentBlock.h"
 #include "model/inline/InlineTypography.h"
@@ -186,6 +188,10 @@ static void readBlockProperties(const QDomElement &properties, QTextBlockFormat 
         std::sort(positions.begin(), positions.end(),
                   [](const auto &left, const auto &right) { return left.position < right.position; });
         format.setTabPositions(positions);
+        for (auto tab = tabs.firstChildElement(); !tab.isNull(); tab = tab.nextSiblingElement()) {
+            if (attr(tab, u"leader") == u"dot")
+                format.setProperty(Reference::TabLeader, true);
+        }
     }
     if (!child(properties, u"shd").isNull())
         format.setBackground(shading(properties));
@@ -326,10 +332,10 @@ void Styles::apply(const QString &id, Paragraph *paragraph, QTextCharFormat &tex
     }
 }
 
-static bool simpleRun(const QDomElement &run)
+static bool simpleRun(const QDomElement &run, bool deleted = false)
 {
     for (auto item = run.firstChildElement(); !item.isNull(); item = item.nextSiblingElement()) {
-        if (isWord(item, u"rPr") || isWord(item, u"t") || isWord(item, u"tab") || isWord(item, u"cr")
+        if (isWord(item, u"rPr") || isWord(item, deleted ? u"delText" : u"t") || isWord(item, u"tab") || isWord(item, u"cr")
             || isWord(item, u"lastRenderedPageBreak"))
             continue;
         if (isWord(item, u"br") && (attr(item, u"type").isEmpty() || attr(item, u"type") == u"textWrapping")
@@ -338,6 +344,21 @@ static bool simpleRun(const QDomElement &run)
         return false;
     }
     return true;
+}
+
+static QDomElement simpleNoteReference(const QDomElement &run)
+{
+    QDomElement note;
+    for (auto token = run.firstChildElement(); !token.isNull(); token = token.nextSiblingElement()) {
+        if (isWord(token, u"rPr") || isWord(token, u"lastRenderedPageBreak"))
+            continue;
+        if (!note.isNull() || (!isWord(token, u"footnoteReference") && !isWord(token, u"endnoteReference"))
+            || !attr(token, u"customMarkFollows").isEmpty()
+            || integer(token, u"id", -1) < 0)
+            return {};
+        note = token;
+    }
+    return note;
 }
 
 static bool simpleSmartTag(const QDomElement &tag)
@@ -364,7 +385,7 @@ static PictureRef pictureRun(const QDomElement &run, const Styles &styles)
             return {};
         drawing = item;
     }
-    return drawing.isNull() ? nullptr : readPicture(drawing, styles.loadImage);
+    return drawing.isNull() ? nullptr : readPicture(drawing, styles);
 }
 
 struct EnclosedField
@@ -458,9 +479,53 @@ static QString hyperlinkTarget(const QDomElement &link, const Styles &styles)
     return styles.loadLink ? styles.loadLink(id) : QString{};
 }
 
+static RevisionMark readRevision(const QDomElement &node)
+{
+    const auto kind = isWord(node, u"del") ? RevisionKind::Deletion : RevisionKind::Insertion;
+    return {attr(node, u"id"), attr(node, u"author"), attr(node, u"date"), kind};
+}
+
+static bool simpleRevision(const QDomElement &node, const Styles &styles, bool allowLink)
+{
+    if (!isWord(node, u"ins") && !isWord(node, u"del"))
+        return false;
+    bool validId = false;
+    const auto revision = readRevision(node);
+    revision.id.toLongLong(&validId);
+    if (!validId || node.firstChildElement().isNull())
+        return false;
+    for (auto item = node.firstChildElement(); !item.isNull(); item = item.nextSiblingElement()) {
+        if (isWord(item, u"r") && simpleRun(item, revision.isDeletion()))
+            continue;
+        if (!allowLink || !isWord(item, u"hyperlink") || hyperlinkTarget(item, styles).isEmpty())
+            return false;
+        for (auto run = item.firstChildElement(); !run.isNull(); run = run.nextSiblingElement())
+            if (!isWord(run, u"r") || !simpleRun(run, revision.isDeletion()))
+                return false;
+    }
+    return true;
+}
+
+static QString commentReference(const QDomElement &run)
+{
+    if (!isWord(run, u"r"))
+        return {};
+    QString id;
+    for (auto token = run.firstChildElement(); !token.isNull(); token = token.nextSiblingElement()) {
+        if (isWord(token, u"rPr"))
+            continue;
+        if (!isWord(token, u"commentReference") || !id.isEmpty())
+            return {};
+        id = attr(token, u"id");
+    }
+    return id;
+}
+
 bool simpleParagraph(const QDomElement &paragraph, const Styles &styles)
 {
     QSet<QString> bookmarks;
+    QSet<QString> comments;
+    QSet<QString> pendingComments;
     bool hasContent = false;
     bool hasEndBookmark = false;
     for (auto item = paragraph.firstChildElement(); !item.isNull(); item = item.nextSiblingElement()) {
@@ -483,20 +548,47 @@ bool simpleParagraph(const QDomElement &paragraph, const Styles &styles)
             hasEndBookmark = true;
             continue;
         }
+        if (isWord(item, u"commentRangeStart")) {
+            const auto id = attr(item, u"id");
+            if (id.isEmpty() || hasEndBookmark || comments.contains(id) || pendingComments.contains(id))
+                return false;
+            comments.insert(id);
+            continue;
+        }
+        if (isWord(item, u"commentRangeEnd")) {
+            const auto id = attr(item, u"id");
+            if (!comments.remove(id))
+                return false;
+            pendingComments.insert(id);
+            continue;
+        }
+        if (const auto reference = commentReference(item); !reference.isEmpty()) {
+            if (!pendingComments.remove(reference))
+                return false;
+            continue;
+        }
         if (hasEndBookmark)
             return false;
         hasContent = true;
-        if (isWord(item, u"r") && simpleRun(item))
+        if (isWord(item, u"r") && (simpleRun(item) || !simpleNoteReference(item).isNull()))
             continue;
         if (isWord(item, u"smartTag") && simpleSmartTag(item))
+            continue;
+        if (simpleRevision(item, styles, true))
             continue;
         if (isWord(item, u"hyperlink") && !hyperlinkTarget(item, styles).isEmpty()) {
             auto part = item.firstChildElement();
             if (part.isNull())
                 return false;
             for (; !part.isNull(); part = part.nextSiblingElement())
-                if (!isWord(part, u"r") || !simpleRun(part))
+                if (!(isWord(part, u"r") && simpleRun(part)) && !simpleRevision(part, styles, false))
                     return false;
+            continue;
+        }
+        if (const auto field = inlineReference(item); field && std::ranges::all_of(field->runs, [](const auto &run) {
+                return isWord(run, u"r") && simpleRun(run);
+            })) {
+            item = field->last;
             continue;
         }
         QDomElement last, style;
@@ -508,14 +600,14 @@ bool simpleParagraph(const QDomElement &paragraph, const Styles &styles)
         if (!picture)
             return false;
     }
-    return bookmarks.isEmpty();
+    return bookmarks.isEmpty() && comments.isEmpty() && pendingComments.isEmpty();
 }
 
-static QString runText(const QDomElement &run)
+static QString runText(const QDomElement &run, bool deleted = false)
 {
     QString result;
     for (auto item = run.firstChildElement(); !item.isNull(); item = item.nextSiblingElement()) {
-        if (isWord(item, u"t"))
+        if (isWord(item, deleted ? u"delText" : u"t"))
             result += item.text();
         else if (isWord(item, u"tab"))
             result += u'\t';
@@ -631,13 +723,13 @@ QList<Run> readDisplayRuns(const QDomElement &paragraph, const Styles &styles,
     constexpr auto CompatibilityNs = u"http://schemas.openxmlformats.org/markup-compatibility/2006";
     const auto displayDrawing = [&](const QDomElement &token) -> PictureRef {
         if (isWord(token, u"drawing"))
-            return readPicture(token, styles.loadImage);
+            return readPicture(token, styles);
         if (localName(token.tagName()) != u"AlternateContent" || elementNamespace(token) != CompatibilityNs)
             return {};
         for (auto choice = token.firstChildElement(); !choice.isNull(); choice = choice.nextSiblingElement()) {
             if (elementNamespace(choice) == CompatibilityNs
                 && (localName(choice.tagName()) == u"Choice" || localName(choice.tagName()) == u"Fallback")) {
-                if (const auto picture = readPicture(child(choice, u"drawing"), styles.loadImage))
+                if (const auto picture = readPicture(child(choice, u"drawing"), styles))
                     return picture;
             }
         }
@@ -687,15 +779,42 @@ QList<Run> readEditableRuns(const QDomElement &paragraph, const Styles &styles,
                             const QTextCharFormat &format, QList<RunSource> &sources)
 {
     QList<Run> result;
+    QStringList comments;
+    const auto annotate = [&comments](QTextCharFormat &target) {
+        if (!comments.isEmpty())
+            target.setProperty(DocumentBlock::CommentIds, comments);
+    };
     for (auto run = paragraph.firstChildElement(); !run.isNull(); run = run.nextSiblingElement()) {
+        if (isWord(run, u"commentRangeStart")) {
+            comments.append(attr(run, u"id"));
+            continue;
+        }
+        if (isWord(run, u"commentRangeEnd")) {
+            comments.removeAll(attr(run, u"id"));
+            continue;
+        }
+        if (isWord(run, u"ins") || isWord(run, u"del")) {
+            auto style = format;
+            annotate(style);
+            style.setProperty(RevisionMark::Property, QVariant::fromValue(readRevision(run)));
+            result.append(readEditableRuns(run, styles, style, sources));
+            continue;
+        }
         if (isWord(run, u"smartTag")) {
-            result.append(readEditableRuns(run, styles, format, sources));
+            auto items = readEditableRuns(run, styles, format, sources);
+            for (auto &item : items) {
+                annotate(item.format);
+                if (item.sourceIndex >= 0)
+                    sources[item.sourceIndex].format = item.format;
+            }
+            result.append(std::move(items));
             continue;
         }
         if (isWord(run, u"hyperlink")) {
             const auto target = hyperlinkTarget(run, styles);
             auto linked = readEditableRuns(run, styles, format, sources);
             for (auto &item : linked) {
+                annotate(item.format);
                 item.format.setAnchor(true);
                 item.format.setAnchorHref(target);
                 if (item.sourceIndex >= 0) {
@@ -706,6 +825,48 @@ QList<Run> readEditableRuns(const QDomElement &paragraph, const Styles &styles,
             result.append(linked);
             continue;
         }
+        if (isWord(run, u"fldSimple") || (isWord(run, u"r") && !child(run, u"fldChar").isNull())) {
+            if (const auto field = inlineReference(run)) {
+                const int identity = int(sources.size());
+                for (const auto &piece : field->runs) {
+                    const auto text = runText(piece);
+                    if (text.isEmpty())
+                        continue;
+                    auto appearance = readRunStyle(styles, piece, format);
+                    appearance.setProperty(Reference::Instruction, field->instruction);
+                    appearance.setProperty(Reference::FieldIdentity, identity);
+                    annotate(appearance);
+                    const auto kind = Reference::fieldName(field->instruction);
+                    if ((kind == u"REF" || kind == u"PAGEREF") && field->instruction.contains(u"\\h", Qt::CaseInsensitive)) {
+                        const auto target = Reference::fieldArgument(field->instruction);
+                        if (!target.isEmpty()) {
+                            appearance.setAnchor(true);
+                            appearance.setAnchorHref(u'#' + target);
+                        }
+                    }
+                    result.append({text, appearance, PageField::None, {}, int(sources.size())});
+                    sources.append({piece, text, appearance, {}});
+                }
+                run = field->last;
+                continue;
+            }
+        }
+        if (isWord(run, u"r")) {
+            if (const auto note = simpleNoteReference(run); !note.isNull()) {
+                const int id = integer(note, u"id", -1);
+                const auto kind = isWord(note, u"endnoteReference") ? NoteKind::Endnote : NoteKind::Footnote;
+                const int number = styles.noteNumber ? styles.noteNumber(kind, id) : id;
+                const auto text = QString::number(number > 0 ? number : id);
+                auto appearance = readRunStyle(styles, run, format);
+                appearance.setVerticalAlignment(QTextCharFormat::AlignSuperScript);
+                appearance.setProperty(Reference::NoteId, id);
+                appearance.setProperty(Reference::NoteType, int(kind));
+                annotate(appearance);
+                result.append({text, appearance, PageField::None, {}, int(sources.size())});
+                sources.append({run, text, appearance, {}});
+                continue;
+            }
+        }
         QDomElement last, style;
         if ((!isWord(run, u"r") || !child(run, u"fldChar").isNull())) {
             if (const auto enclosed = enclosedField(run, last, style)) {
@@ -713,6 +874,7 @@ QList<Run> readEditableRuns(const QDomElement &paragraph, const Styles &styles,
                 runFormat.setProperty(InlineTypography::Kind, int(InlineLayout::Enclosed));
                 runFormat.setProperty(InlineTypography::Option, enclosed->symbol);
                 runFormat.setProperty(InlineTypography::Enlarged, enclosed->enlarged);
+                annotate(runFormat);
                 const int source = isWord(run, u"fldSimple") ? int(sources.size()) : -1;
                 result.append({enclosed->text, runFormat, PageField::None, {}, source});
                 if (source >= 0)
@@ -723,11 +885,12 @@ QList<Run> readEditableRuns(const QDomElement &paragraph, const Styles &styles,
             if (!isWord(run, u"r"))
                 continue;
         }
-        const auto text = runText(run);
+        const auto text = runText(run, RevisionMark::from(format).isDeletion());
         const auto picture = text.isEmpty() ? pictureRun(run, styles) : nullptr;
         if (text.isEmpty() && !picture)
             continue;
-        const auto runFormat = readRunStyle(styles, run, format);
+        auto runFormat = readRunStyle(styles, run, format);
+        annotate(runFormat);
         result.append({text, runFormat, PageField::None, {}, int(sources.size()), picture});
         sources.append({run, text, runFormat, picture});
     }
@@ -787,9 +950,8 @@ static QDomElement writeRun(QDomDocument &xml, const Run &run, const QList<RunSo
         && (run.picture || source->format == run.format))
         return xml.importNode(source->element, true).toElement();
     if (run.picture) {
-        if (source && source->picture && source->picture->shape.has_value() == run.picture->shape.has_value()
-            && (run.picture->shape || source->picture->image.cacheKey() == run.picture->image.cacheKey())) {
-            const auto changed = rewritePicture(xml, source->element, *source->picture, *run.picture);
+        if (source && source->picture && source->picture->shape.has_value() == run.picture->shape.has_value()) {
+            const auto changed = pictures.rewrite(xml, source->element, *source->picture, *run.picture);
             if (!changed.isNull())
                 return changed;
         }
@@ -909,11 +1071,20 @@ static QDomElement writeRun(QDomDocument &xml, const Run &run, const QList<RunSo
     if (properties.hasAttributes() || properties.hasChildNodes())
         result.appendChild(properties);
 
+    if (format.hasProperty(Reference::NoteId)) {
+        const auto kind = NoteKind(format.intProperty(Reference::NoteType));
+        auto note = createWord(xml, noteTag(kind).toString() + u"Reference");
+        const auto id = QString::number(format.intProperty(Reference::NoteId));
+        setAttr(note, u"id", id);
+        result.appendChild(note);
+        return result;
+    }
+
     QString segment;
     const auto flush = [&] {
         if (segment.isEmpty())
             return;
-        auto element = createWord(xml, u"t");
+        auto element = createWord(xml, RevisionMark::from(format).isDeletion() ? u"delText" : u"t");
         element.setAttribute(u"xml:space"_s, u"preserve"_s);
         element.appendChild(xml.createTextNode(segment));
         result.appendChild(element);
@@ -957,7 +1128,7 @@ static qsizetype smartTagEnd(const QDomElement &tag, const QList<Run> &runs, qsi
                 return start;
             const auto &run = runs.at(end);
             const auto *original = sourceForRun(run, sources);
-            if (!original || original->element != item || run.picture || run.format.isAnchor()
+            if (!original || original->element != item || run.picture || run.format.isAnchor() || RevisionMark::from(run.format).isValid()
                 || !remaining.startsWith(run.text))
                 return start;
             remaining = remaining.sliced(run.text.size());
@@ -1017,7 +1188,7 @@ QDomElement writeParagraph(QDomDocument &xml, const Paragraph &paragraph, const 
     if (format.boolProperty(DocumentBlock::ContextualSpacing) != original.boolProperty(DocumentBlock::ContextualSpacing))
         setProperty(xml, properties, u"contextualSpacing",
                     format.boolProperty(DocumentBlock::ContextualSpacing) ? u"1"_s : u"0"_s, ParagraphOrder);
-    if (format.headingLevel() != original.headingLevel())
+    if (format.property(QTextFormat::HeadingLevel) != original.property(QTextFormat::HeadingLevel))
         setProperty(xml, properties, u"outlineLvl",
                     QString::number(format.headingLevel() > 0 ? format.headingLevel() - 1 : 9), ParagraphOrder);
     const auto twips = [](qreal pixels) { return QString::number(qRound(pixels / Twip)); };
@@ -1073,6 +1244,24 @@ QDomElement writeParagraph(QDomDocument &xml, const Paragraph &paragraph, const 
         else
             setAttr(indent, format.textIndent() < 0 ? u"hanging" : u"firstLine", twips(qAbs(format.textIndent())));
     }
+    if (format.tabPositions() != original.tabPositions()
+        || format.boolProperty(Reference::TabLeader) != original.boolProperty(Reference::TabLeader)) {
+        properties.removeChild(child(properties, u"tabs"));
+        if (!format.tabPositions().isEmpty()) {
+            auto tabs = ensureProperty(xml, properties, u"tabs", ParagraphOrder);
+            for (const auto &position : format.tabPositions()) {
+                auto tab = createWord(xml, u"tab");
+                const auto align = position.type == QTextOption::RightTab ? u"right"_s
+                    : position.type == QTextOption::CenterTab ? u"center"_s
+                    : position.type == QTextOption::DelimiterTab ? u"decimal"_s : u"left"_s;
+                setAttr(tab, u"val", align);
+                setAttr(tab, u"pos", twips(position.position));
+                if (position.type == QTextOption::RightTab && format.boolProperty(Reference::TabLeader))
+                    setAttr(tab, u"leader", u"dot"_s);
+                tabs.appendChild(tab);
+            }
+        }
+    }
     if (properties.hasAttributes() || properties.hasChildNodes())
         result.appendChild(properties);
     if (source && keepAttributes) {
@@ -1081,14 +1270,106 @@ QDomElement writeParagraph(QDomDocument &xml, const Paragraph &paragraph, const 
                 result.appendChild(xml.importNode(item, true));
         }
     }
+    QString generatedBookmarkId;
+    const auto bookmark = format.stringProperty(Reference::Bookmark);
+    if (!bookmark.isEmpty() && (!source || keepAttributes)) {
+        bool existing = false;
+        if (source) {
+            for (auto item = source->element.firstChildElement(); !item.isNull(); item = item.nextSiblingElement())
+                existing |= isWord(item, u"bookmarkStart") && attr(item, u"name") == bookmark;
+        }
+        if (!existing) {
+            generatedBookmarkId = pictures.bookmarkId(bookmark);
+            if (!generatedBookmarkId.isEmpty()) {
+                auto marker = createWord(xml, u"bookmarkStart");
+                setAttr(marker, u"id", generatedBookmarkId);
+                setAttr(marker, u"name", bookmark);
+                result.appendChild(marker);
+            }
+        }
+    }
+    if (const auto instruction = format.stringProperty(Reference::GroupStart); !instruction.isEmpty())
+        appendFieldStart(xml, result, instruction);
     QString previousLink;
     QDomElement wrapper;
     QDomElement originalWrapper;
+    QStringList activeComments;
+    RevisionMark activeRevision;
+    QDomElement changeWrapper;
+    const bool annotated = std::ranges::any_of(paragraph.runs, [](const Run &run) {
+        return run.format.hasProperty(DocumentBlock::CommentIds);
+    });
+    const auto changeComments = [&](const QStringList &next) {
+        if (activeComments == next)
+            return;
+        previousLink.clear();
+        activeRevision = {};
+        changeWrapper = {};
+        for (const auto &id : activeComments) {
+            if (next.contains(id))
+                continue;
+            auto end = createWord(xml, u"commentRangeEnd");
+            setAttr(end, u"id", id);
+            result.appendChild(end);
+            auto note = createWord(xml, u"r");
+            auto reference = createWord(xml, u"commentReference");
+            setAttr(reference, u"id", id);
+            note.appendChild(reference);
+            result.appendChild(note);
+        }
+        for (const auto &id : next) {
+            if (activeComments.contains(id))
+                continue;
+            auto start = createWord(xml, u"commentRangeStart");
+            setAttr(start, u"id", id);
+            result.appendChild(start);
+        }
+        activeComments = next;
+    };
     for (qsizetype index = 0; index < paragraph.runs.size(); ++index) {
         const auto &run = paragraph.runs.at(index);
+        if (annotated)
+            changeComments(run.format.property(DocumentBlock::CommentIds).toStringList());
+        const auto revision = RevisionMark::from(run.format);
+        if (revision != activeRevision) {
+            previousLink.clear();
+            changeWrapper = {};
+            activeRevision = revision;
+            if (revision.isValid()) {
+                changeWrapper = createWord(xml, revision.isDeletion() ? u"del" : u"ins");
+                pictures.deferRevisionId(changeWrapper, revision.id);
+                setAttr(changeWrapper, u"author", revision.author);
+                if (!revision.date.isEmpty())
+                    setAttr(changeWrapper, u"date", revision.date);
+                result.appendChild(changeWrapper);
+            }
+        }
+        auto destination = changeWrapper.isNull() ? result : changeWrapper;
+        if (const auto instruction = run.format.stringProperty(Reference::Instruction); !instruction.isEmpty()) {
+            auto field = createWord(xml, u"fldSimple");
+            setAttr(field, u"instr", instruction);
+            const auto identity = run.format.property(Reference::FieldIdentity);
+            while (index < paragraph.runs.size()) {
+                const auto &piece = paragraph.runs.at(index);
+                if (piece.format.stringProperty(Reference::Instruction) != instruction
+                    || piece.format.property(Reference::FieldIdentity) != identity
+                    || piece.format.property(DocumentBlock::CommentIds) != run.format.property(DocumentBlock::CommentIds)
+                    || RevisionMark::from(piece.format) != revision)
+                    break;
+                const auto content = writeRun(xml, piece, runs, pictures);
+                if (content.isNull())
+                    return {};
+                field.appendChild(content);
+                ++index;
+            }
+            --index;
+            destination.appendChild(field);
+            previousLink.clear();
+            continue;
+        }
         const auto *runSource = sourceForRun(run, runs);
         const auto tag = runSource ? runSource->element.parentNode().toElement() : QDomElement{};
-        if (isWord(tag, u"smartTag")) {
+        if (!annotated && !revision.isValid() && isWord(tag, u"smartTag")) {
             const auto end = smartTagEnd(tag, paragraph.runs, index, runs);
             if (end > index) {
                 auto annotation = xml.importNode(tag, false).toElement();
@@ -1110,7 +1391,7 @@ QDomElement writeParagraph(QDomDocument &xml, const Paragraph &paragraph, const 
         if (target.isEmpty()) {
             previousLink.clear();
             wrapper = {};
-            result.appendChild(element);
+            destination.appendChild(element);
             continue;
         }
         const auto originalLink = runSource && runSource->format.anchorHref() == target ? runSource->hyperlink : QDomElement{};
@@ -1120,10 +1401,18 @@ QDomElement writeParagraph(QDomDocument &xml, const Paragraph &paragraph, const 
                 : xml.importNode(originalWrapper, false).toElement();
             if (wrapper.isNull())
                 return {};
-            result.appendChild(wrapper);
+            destination.appendChild(wrapper);
             previousLink = target;
         }
         wrapper.appendChild(element);
+    }
+    changeComments({});
+    if (format.boolProperty(Reference::GroupEnd))
+        appendFieldEnd(xml, result);
+    if (!generatedBookmarkId.isEmpty()) {
+        auto marker = createWord(xml, u"bookmarkEnd");
+        setAttr(marker, u"id", generatedBookmarkId);
+        result.appendChild(marker);
     }
     if (source && keepAttributes) {
         for (auto item = source->element.firstChildElement(); !item.isNull(); item = item.nextSiblingElement()) {

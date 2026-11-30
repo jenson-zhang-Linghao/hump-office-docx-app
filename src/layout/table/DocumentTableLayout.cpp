@@ -72,14 +72,19 @@ void DocumentLayout::showCellSelection(const QList<CellHighlight> &ranges, const
         edit.endEditBlock();
 }
 
-void DocumentLayout::placeTableHandles(const LayoutGroup &group, const QTextDocument &document,
+void DocumentLayout::placeTableHandles(LayoutGroup &group, const QTextDocument &document,
                                         int pageCount, qreal pageHeight) const
 {
     // Place parent handles first so a nested table starting in the first
     // cell cannot cover its parent's handle.
-    for (auto entry = group.editableTables.crbegin(); entry != group.editableTables.crend(); ++entry) {
-        const auto &[position, table, width] = *entry;
+    for (auto entry = group.editableTables.rbegin(); entry != group.editableTables.rend(); ++entry) {
+        auto *table = entry->table;
         const auto bounds = document.documentLayout()->frameBoundingRect(table);
+        const auto cell = table->cellAt(0, 0).format().toTableCellFormat();
+        const auto topPadding = cell.hasProperty(QTextFormat::TableCellTopPadding)
+            ? cell.topPadding() : table->format().cellPadding();
+        entry->resizeBounds = bounds.adjusted(0, -m_geometry.documentLength(topPadding + cell.topBorder()), 0, 0);
+        entry->resizeGrid.reset();
         const int localPage = qBound(0, qFloor(bounds.top() / pageHeight), pageCount - 1);
         auto &page = m_pages[group.firstPage + localPage];
         constexpr qreal size = 14;
@@ -94,7 +99,7 @@ void DocumentLayout::placeTableHandles(const LayoutGroup &group, const QTextDocu
             handle.moveTop(overlap->rect.bottom() + 2);
         }
         if (handle.bottom() <= pageHeight)
-            page.tableHandles.append({position, handle});
+            page.tableHandles.append({entry->position, handle});
     }
 }
 
@@ -174,6 +179,7 @@ QList<qreal> DocumentLayout::tableRowHeights(int position, int firstRow, int row
     if (!entry)
         return {};
     const auto &table = *entry->table;
+    const auto padding = table.format().cellPadding();
     QList<qreal> heights;
     for (int row = firstRow; row < qMin(firstRow + rows, table.rows()); ++row) {
         qreal rowHeight = 0;
@@ -182,7 +188,9 @@ QList<qreal> DocumentLayout::tableRowHeights(int position, int firstRow, int row
             if (cell.column() != col || cell.row() != row || cell.rowSpan() > 1)
                 continue;
             const auto format = cell.format().toTableCellFormat();
-            qreal height = m_geometry.documentLength(format.topPadding() + format.bottomPadding());
+            const auto top = format.hasProperty(QTextFormat::TableCellTopPadding) ? format.topPadding() : padding;
+            const auto bottom = format.hasProperty(QTextFormat::TableCellBottomPadding) ? format.bottomPadding() : padding;
+            qreal height = m_geometry.documentLength(top + bottom + (format.topBorder() + format.bottomBorder()) / 2);
             for (auto it = cell.begin(); !it.atEnd(); ++it) {
                 const auto block = it.currentBlock();
                 if (!block.isValid())
@@ -201,8 +209,7 @@ QList<qreal> DocumentLayout::tableRowHeights(int position, int firstRow, int row
 
 void DocumentLayout::invalidateTableGeometry()
 {
-    m_rebuildProjection = true;
-    m_pagesDirty = true;
+    invalidateProjection();
 }
 
 void DocumentLayout::setTableGridlines(bool show)

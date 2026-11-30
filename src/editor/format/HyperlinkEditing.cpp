@@ -1,6 +1,9 @@
 #include "editor/PagedEditor.h"
 #include "editor/qt/DocumentAdapter.h"
 #include "editor/qt/PictureObject.h"
+#include "io/docx/DocxFile.h"
+
+#include <QDesktopServices>
 
 #include <QInputDialog>
 #include <QMessageBox>
@@ -66,8 +69,19 @@ QString PagedEditor::hyperlinkTarget() const
     return {};
 }
 
+bool PagedEditor::canLink() const
+{
+    return !isEditingTextBox() && !hyperlinkRange().isNull();
+}
+
+bool PagedEditor::hasHyperlink() const
+{
+    return !hyperlinkTarget().isEmpty();
+}
+
 void PagedEditor::editHyperlink()
 {
+    finishComposition();
     const auto range = hyperlinkRange();
     if (range.isNull())
         return;
@@ -111,6 +125,18 @@ void PagedEditor::editHyperlink()
     m_selection.clearFlow();
     m_cursor = edit;
     cursorChanged();
+}
+
+void PagedEditor::followHyperlink()
+{
+    const auto target = hyperlinkTarget();
+    if (target.startsWith(u'#')) {
+        followReferenceBookmark(QStringView(target).sliced(1));
+        return;
+    }
+    const QUrl url(target);
+    if (url.isValid() && (url.scheme() == u"https" || url.scheme() == u"http" || url.scheme() == u"mailto"))
+        QDesktopServices::openUrl(url);
 }
 
 void PagedEditor::clearHyperlink()

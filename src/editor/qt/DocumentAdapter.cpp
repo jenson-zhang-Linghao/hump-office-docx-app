@@ -1,4 +1,5 @@
 #include "editor/qt/DocumentAdapter.h"
+#include "model/review/Revision.h"
 #include "editor/qt/PictureObject.h"
 #include "model/document/Document.h"
 #include "editor/qt/DocumentBlock.h"
@@ -161,6 +162,7 @@ QList<Table> populate(const Document &model, QTextDocument &document)
     frame.setTopMargin(margins.top());
     frame.setRightMargin(margins.right());
     frame.setBottomMargin(margins.bottom());
+    frame.setProperty(Reference::BibliographyStyle, int(model.settings.citationStyle));
     document.rootFrame()->setFrameFormat(frame);
 
     QTextCursor cursor(&document);
@@ -339,6 +341,8 @@ void captureFragmentBlocks(Story &story, QTextFrame::iterator it, QTextFrame::it
         paragraph.textFormat = PictureObject::textFormat(paragraph.textFormat);
         paragraph.textFormat.clearProperty(SourceRun);
         paragraph.format.setPageBreakPolicy(QTextFormat::PageBreak_Auto);
+        paragraph.format.clearProperty(DocumentBlock::CoverPage);
+        paragraph.textFormat.clearProperty(DocumentBlock::CommentIds);
         int position = block.position();
         QList<Run> runs;
         for (auto &run : paragraph.runs) {
@@ -349,12 +353,44 @@ void captureFragmentBlocks(Story &story, QTextFrame::iterator it, QTextFrame::it
                 if (!run.picture)
                     run.text = run.text.mid(left - position, right - left);
                 run.sourceIndex = -1;
+                run.format.clearProperty(DocumentBlock::CommentIds);
                 runs.append(std::move(run));
             }
             position += length;
         }
         paragraph.runs = std::move(runs);
         story.blocks.append(std::move(paragraph));
+    }
+}
+
+void clearClipboardAnnotations(Paragraph &paragraph, bool &removedDeletedText)
+{
+    for (const auto key : {Reference::Bookmark, Reference::GroupKind, Reference::GroupStart, Reference::GroupEnd})
+        paragraph.format.clearProperty(key);
+    paragraph.textFormat = Reference::textFormat(paragraph.textFormat);
+    paragraph.textFormat.clearProperty(RevisionMark::Property);
+    paragraph.textFormat.clearProperty(DocumentBlock::CommentIds);
+    const auto removed = paragraph.runs.removeIf([](const Run &run) { return RevisionMark::from(run.format).isDeletion(); });
+    removedDeletedText |= removed > 0;
+    for (auto &run : paragraph.runs) {
+        run.format.clearProperty(RevisionMark::Property);
+        run.format.clearProperty(DocumentBlock::CommentIds);
+        run.format = Reference::textFormat(run.format);
+    }
+}
+
+void clearClipboardAnnotations(Story &story, bool &removedDeletedText)
+{
+    for (auto &block : story.blocks) {
+        if (auto *paragraph = std::get_if<Paragraph>(&block)) {
+            clearClipboardAnnotations(*paragraph, removedDeletedText);
+        } else if (auto *table = std::get_if<std::shared_ptr<const Table>>(&block)) {
+            auto copied = std::make_shared<Table>(**table);
+            for (auto &row : copied->rows)
+                for (auto &cell : row.cells)
+                    clearClipboardAnnotations(cell.content, removedDeletedText);
+            *table = std::move(copied);
+        }
     }
 }
 
@@ -366,7 +402,8 @@ std::optional<Story> captureBody(const QTextDocument &document, const QList<Tabl
     return captureStory(root->begin(), root->end(), StoryKind::Body, previews, partName);
 }
 
-Story captureSelection(const QTextDocument &document, int first, int last, const QTextTable *table, QRect cells)
+Story captureSelection(const QTextDocument &document, int first, int last, const QTextTable *table, QRect cells,
+                       bool &removedDeletedText)
 {
     Story story;
     if (table && !cells.isEmpty()) {
@@ -376,6 +413,7 @@ Story captureSelection(const QTextDocument &document, int first, int last, const
         const auto *root = document.rootFrame();
         captureFragmentBlocks(story, root->begin(), root->end(), first, last);
     }
+    clearClipboardAnnotations(story, removedDeletedText);
     return story;
 }
 

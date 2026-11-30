@@ -56,6 +56,14 @@ QIcon ContextMenuAppearance::icon(Symbol symbol)
         path.lineTo(8, 3);
         path.lineTo(12.5, 13);
         painter.drawLine(QPointF(5.5, 9), QPointF(10.5, 9));
+    } else if (symbol == Symbol::Crop) {
+        path.moveTo(5.2, 2);
+        path.lineTo(5.2, 10.8);
+        path.lineTo(14, 10.8);
+        path.moveTo(2, 5.2);
+        path.lineTo(10.8, 5.2);
+        path.lineTo(10.8, 14);
+        painter.fillRect(QRectF(5.8, 5.8, 4.4, 4.4), QColor(u"#b5ddf4"_s));
     } else if (symbol == Symbol::Wrap) {
         painter.drawRect(QRectF(3, 5.5, 6, 5));
         painter.drawLine(QPointF(3, 2.5), QPointF(13, 2.5));

@@ -80,8 +80,7 @@ QTextTable *TableEditor::insert(int rows, int columns)
     }
     QTextCursor following(m_cursor.document());
     following.setPosition(table->lastPosition() + 1);
-    if (following.block().text().isEmpty())
-        followingFormat.setProperty(DocumentBlock::TableSeparator, true);
+    followingFormat.clearProperty(DocumentBlock::TableSeparator);
     following.setBlockFormat(followingFormat);
     m_cursor.endEditBlock();
     return table;

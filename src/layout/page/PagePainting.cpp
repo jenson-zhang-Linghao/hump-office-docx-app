@@ -75,8 +75,35 @@ const QList<DocumentLayout::PageLine> &DocumentLayout::linesOnPage(const Page &p
     return group.linesByPage.insert(page.localPage, std::move(lines)).value();
 }
 
+std::unique_ptr<DocumentLayout> DocumentLayout::printProjection() const
+{
+    if (!m_showEditingMarks && !m_showComments)
+        return {};
+
+    auto layout = std::make_unique<DocumentLayout>(m_body, m_device);
+    layout->setSections(m_sections);
+    layout->setTables(m_tables);
+    layout->setNumbering(m_numbering);
+    return layout;
+}
+
+void DocumentLayout::drawPrintedPage(QPainter &painter, int index) const
+{
+    showCellSelection({}, {});
+    QPalette palette;
+    palette.setColor(QPalette::Text, Qt::black);
+    paintPage(painter, index, palette, {}, {}, false);
+}
+
 void DocumentLayout::drawPage(QPainter &painter, int index, const QPalette &palette,
                               const QList<QTextCursor> &selections, const QBrush &selectionBackground) const
+{
+    paintPage(painter, index, palette, selections, selectionBackground, true);
+}
+
+void DocumentLayout::paintPage(QPainter &painter, int index, const QPalette &palette,
+                               const QList<QTextCursor> &selections, const QBrush &selectionBackground,
+                               bool showTableGuides) const
 {
     ensurePages(!selections.isEmpty());
     ensurePreedit();
@@ -156,10 +183,11 @@ void DocumentLayout::drawPage(QPainter &painter, int index, const QPalette &pale
         }
         document.documentLayout()->draw(&painter, context);
     }
-    if (!page.tableDiagonals.isEmpty() || !page.tableGuides.isEmpty()) {
+    const bool drawGuides = showTableGuides && !page.tableGuides.isEmpty();
+    if (!page.tableDiagonals.isEmpty() || drawGuides) {
         painter.save();
         painter.setClipRect(page.body.translated(-page.horizontalShift, slice.y()), Qt::IntersectClip);
-        if (!page.tableGuides.isEmpty()) {
+        if (drawGuides) {
             QPen pen(QColor(142, 154, 169), 0, Qt::DotLine);
             painter.setPen(pen);
             painter.drawLines(page.tableGuides);

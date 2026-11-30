@@ -19,6 +19,8 @@ constexpr int TableSeparator = QTextFormat::UserProperty + 14;
 constexpr int NumberingId = QTextFormat::UserProperty + 16;
 constexpr int NumberingLevel = QTextFormat::UserProperty + 17;
 constexpr int KeepLines = QTextFormat::UserProperty + 33;
+constexpr int CoverPage = QTextFormat::UserProperty + 41;
+constexpr int CommentIds = QTextFormat::UserProperty + 42;
 constexpr int CharacterStyle = QTextFormat::UserProperty + 24;
 constexpr int Highlight = QTextFormat::UserProperty + 23;
 

@@ -325,15 +325,19 @@ QTextTable *TableLayout::appendEditable(QTextCursor &cursor, const QTextTable &s
             writeCell(text, from, to, textWidth);
             const qreal minimumHeight = cell.doubleProperty(TableCellMinimumHeight);
             if (minimumHeight > 0 && from.rowSpan() == 1) {
+                const auto topPadding = cell.hasProperty(QTextFormat::TableCellTopPadding)
+                    ? cell.topPadding() : format.cellPadding();
+                const auto bottomPadding = cell.hasProperty(QTextFormat::TableCellBottomPadding)
+                    ? cell.bottomPadding() : format.cellPadding();
                 const auto naturalHeight = editableCellTextHeight(to, *cursor.document(), textWidth)
-                    + cell.topPadding() + cell.bottomPadding() + qCeil((cell.topBorder() + cell.bottomBorder()) / 2);
+                    + topPadding + bottomPadding + qCeil((cell.topBorder() + cell.bottomBorder()) / 2);
                 // Keep text reachable in the editor even when it outgrows an
                 // exact Word row. The DOCX writer retains the original rule.
                 const qreal extra = qMax(0.0, minimumHeight - naturalHeight);
                 const qreal above = cell.verticalAlignment() == QTextCharFormat::AlignBottom ? extra
                     : cell.verticalAlignment() == QTextCharFormat::AlignMiddle ? extra / 2 : 0;
-                cell.setTopPadding(cell.topPadding() + above);
-                cell.setBottomPadding(cell.bottomPadding() + extra - above);
+                cell.setTopPadding(topPadding + above);
+                cell.setBottomPadding(bottomPadding + extra - above);
                 to.setFormat(m_geometry.cell(cell));
             }
         }

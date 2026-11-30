@@ -42,6 +42,15 @@ std::optional<PictureHandle> at(QPointF point, const QRectF &rect, qreal angle)
     return result;
 }
 
+bool onFrame(QPointF point, const QRectF &rect, qreal angle)
+{
+    constexpr qreal tolerance = 4;
+    point = PictureGeometry::rotationAround(rect.center(), -angle).map(point);
+    const auto outer = rect.adjusted(-tolerance, -tolerance, tolerance, tolerance);
+    const auto inner = rect.adjusted(tolerance, tolerance, -tolerance, -tolerance);
+    return outer.contains(point) && (inner.isEmpty() || !inner.contains(point));
+}
+
 Qt::CursorShape cursorShape(PictureHandle handle, qreal angle)
 {
     if (handle == PictureHandle::Rotate)

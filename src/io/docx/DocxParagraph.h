@@ -2,6 +2,8 @@
 
 #include "io/docx/drawing/DocxPicture.h"
 #include "model/block/Paragraph.h"
+#include "model/review/DocumentStatistics.h"
+#include "model/reference/References.h"
 #include "model/style/StyleSheet.h"
 
 #include <QDomDocument>
@@ -23,7 +25,7 @@ struct BlockSource
     QDomElement element;
     Paragraph snapshot;
     bool protectedContent = false;
-    qsizetype protectedCharacters = 0;
+    DocumentStatistics protectedStatistics;
 };
 
 struct Styles
@@ -35,6 +37,7 @@ struct Styles
     StyleSheet model;
     ImageLoader loadImage;
     std::function<QString(const QString &)> loadLink;
+    std::function<int(NoteKind, int)> noteNumber;
 };
 
 // An unchanged element still identifies its source so the enclosing document can retain its original XML.

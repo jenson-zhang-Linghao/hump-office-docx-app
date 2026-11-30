@@ -109,6 +109,8 @@ QString convertCase(const QString &text, TextCase mode)
 
 QList<QTextCursor> PagedEditor::formattingTargets() const
 {
+    if (m_shapeTextEdit)
+        return m_shapeTextEdit->paragraphRanges();
     if (hasSelection())
         return m_selection.textRanges();
     return canEdit() ? QList<QTextCursor>{m_cursor} : QList<QTextCursor>{};
@@ -120,9 +122,9 @@ void PagedEditor::changeCase(TextCase mode)
     auto ranges = formattingTargets();
     if (ranges.isEmpty())
         return;
-    if (!hasSelection())
+    if (!hasTextSelection())
         ranges.first().select(QTextCursor::WordUnderCursor);
-    m_cursor.beginEditBlock();
+    textEditor().cursor().beginEditBlock();
     for (const auto &range : ranges) {
         const auto block = range.block();
         const auto converted = convertCase(block.text(), mode);
@@ -137,8 +139,8 @@ void PagedEditor::changeCase(TextCase mode)
             edit.insertText(text, style.charFormat());
         }
     }
-    m_cursor.endEditBlock();
-    cursorChanged();
+    textEditor().cursor().endEditBlock();
+    textFormattingChanged();
 }
 
 void PagedEditor::applyFormatting(const FormatSample &sample, bool wordAtCaret, bool entireParagraph)
@@ -146,7 +148,7 @@ void PagedEditor::applyFormatting(const FormatSample &sample, bool wordAtCaret, 
     auto ranges = formattingTargets();
     if (ranges.isEmpty())
         return;
-    m_cursor.beginEditBlock();
+    textEditor().cursor().beginEditBlock();
     for (auto &range : ranges) {
         if (sample.paragraph) {
             QTextCursor paragraph(range.block());
@@ -158,15 +160,32 @@ void PagedEditor::applyFormatting(const FormatSample &sample, bool wordAtCaret, 
         if (entireParagraph) {
             range = QTextCursor(range.block());
             range.movePosition(QTextCursor::EndOfBlock, QTextCursor::KeepAnchor);
-        } else if (wordAtCaret && !hasSelection())
+        } else if (wordAtCaret && !hasTextSelection())
             range.select(QTextCursor::WordUnderCursor);
-        for (auto &edit : textFragments(range))
-            edit.setCharFormat(sample.text);
+        for (auto &edit : textFragments(range)) {
+            auto format = Reference::textFormat(sample.text);
+            auto previous = edit;
+            previous.setPosition(edit.selectionStart() + 1);
+            const auto original = previous.charFormat();
+            for (const int property : {RevisionMark::Property, DocumentBlock::CommentIds, Reference::Instruction,
+                                       Reference::FieldIdentity, Reference::NoteId, Reference::NoteType}) {
+                format.clearProperty(property);
+                if (original.hasProperty(property))
+                    format.setProperty(property, original.property(property));
+            }
+            if (original.hasProperty(Reference::Instruction) && original.isAnchor()) {
+                format.setAnchor(true);
+                format.setAnchorHref(original.anchorHref());
+            }
+            if (original.hasProperty(Reference::NoteId))
+                format.setVerticalAlignment(QTextCharFormat::AlignSuperScript);
+            edit.setCharFormat(format);
+        }
     }
-    if (!hasSelection())
-        m_cursor.setCharFormat(sample.text);
-    m_cursor.endEditBlock();
-    cursorChanged();
+    if (!hasTextSelection())
+        textEditor().cursor().setCharFormat(sample.text);
+    textEditor().cursor().endEditBlock();
+    textFormattingChanged();
 }
 
 void PagedEditor::clearFormatting()
@@ -230,9 +249,11 @@ void PagedEditor::copyFormatting()
     }
     auto format = PictureObject::textFormat(probe.charFormat());
     format.clearProperty(DocumentAdapter::SourceRun);
+    format.clearProperty(RevisionMark::Property);
+    format.clearProperty(DocumentBlock::CommentIds);
     format.clearProperty(QTextFormat::ObjectIndex);
     const auto &first = ranges.first();
-    const bool wholeParagraph = !hasSelection() || ranges.size() > 1
+    const bool wholeParagraph = !hasTextSelection() || ranges.size() > 1
         || (first.selectionStart() == first.block().position()
             && first.selectionEnd() >= first.block().position() + first.block().length() - 1);
     m_formatSample = FormatSample{format, wholeParagraph
@@ -249,6 +270,8 @@ void PagedEditor::pasteFormatting()
 
 void PagedEditor::toggleFormatPainter(bool continuous)
 {
+    if (isEditingTextBox())
+        return;
     if (m_formatPainterActive && !continuous) {
         stopFormatPainter();
         return;
@@ -307,7 +330,7 @@ void PagedEditor::applyList(QString format, QString label, bool multilevel, int 
 void PagedEditor::applyListLevels(QHash<int, NumberingLevel> levels, const QString &name)
 {
     finishComposition();
-    if (!m_file || !canFormat())
+    if (!m_file || !canFormat() || isEditingTextBox())
         return;
     int id = 0;
     if (!levels.isEmpty()) {
@@ -326,6 +349,8 @@ void PagedEditor::applyListLevels(QHash<int, NumberingLevel> levels, const QStri
 void PagedEditor::assignList(int id, int depth)
 {
     finishComposition();
+    if (isEditingTextBox())
+        return;
     const auto ranges = formattingTargets();
     const auto levels = numbering().lists.value(id);
     if (id > 0 && levels.isEmpty())
@@ -378,6 +403,8 @@ bool PagedEditor::isList(bool bullets) const
 void PagedEditor::setListDepth(int depth)
 {
     finishComposition();
+    if (isEditingTextBox())
+        return;
     m_cursor.beginEditBlock();
     for (const auto &range : formattingTargets()) {
         QTextCursor paragraph(range.block());
@@ -393,7 +420,7 @@ void PagedEditor::setListDepth(int depth)
 
 bool PagedEditor::changeListDepth(int step)
 {
-    if (!m_file)
+    if (!m_file || isEditingTextBox())
         return false;
     const auto ranges = formattingTargets();
     if (ranges.isEmpty())
@@ -428,6 +455,8 @@ bool PagedEditor::changeListDepth(int step)
 
 QTextCursor PagedEditor::inlineLayoutTarget() const
 {
+    if (isEditingTextBox())
+        return {};
     const auto ranges = formattingTargets();
     if (ranges.size() != 1)
         return {};
@@ -465,6 +494,8 @@ QTextCharFormat PagedEditor::inlineLayoutFormat() const
 void PagedEditor::setInlineLayout(InlineLayout kind, QString option, bool enlarged, const QString &text)
 {
     finishComposition();
+    if (isEditingTextBox())
+        return;
     auto ranges = formattingTargets();
     if (ranges.isEmpty())
         return;

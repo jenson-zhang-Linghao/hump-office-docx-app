@@ -1,5 +1,6 @@
 #include "io/docx/drawing/DocxShape.h"
 #include "io/docx/DocxXml.h"
+#include "io/docx/DocxParagraph.h"
 
 #include <algorithm>
 #include <QtMath>
@@ -19,20 +20,6 @@ QColor readColor(const QDomElement &element, const QString &ns)
     if (color.isValid() && !alpha.isNull())
         color.setAlphaF(qBound(0.0, alpha.attribute(u"val"_s).toInt() / 100000.0, 1.0));
     return color;
-}
-
-void collectText(const QDomElement &parent, QString &text)
-{
-    for (auto node = parent.firstChildElement(); !node.isNull(); node = node.nextSiblingElement()) {
-        if (isWord(node, u"t"))
-            text += node.text();
-        else if (isWord(node, u"br") || isWord(node, u"cr"))
-            text += u'\n';
-        else if (isWord(node, u"tab"))
-            text += u'\t';
-        else if (isWord(node, u"r") || isWord(node, u"hyperlink") || isWord(node, u"ins"))
-            collectText(node, text);
-    }
 }
 
 QDomElement appendDrawing(QDomDocument &xml, QDomElement parent, const QString &ns, QStringView name)
@@ -80,7 +67,7 @@ QDomElement findDrawingChild(const QDomElement &parent, QStringView name, QStrin
     return {};
 }
 
-std::optional<GraphicShape> readShape(const QDomElement &node, const QString &ns)
+std::optional<GraphicShape> readShape(const QDomElement &node, const QString &ns, const Styles &styles)
 {
     const auto properties = findDrawingChild(node, u"spPr", WordShapeNs);
     if (properties.isNull() || !findDrawingChild(properties, u"custGeom", ns).isNull())
@@ -115,39 +102,58 @@ std::optional<GraphicShape> readShape(const QDomElement &node, const QString &ns
     if (line.hasAttribute(u"w"_s))
         shape.outlineWidth = qMax(0.0, line.attribute(u"w"_s).toLongLong() / EmuPerPixel);
 
+    const auto kind = findDrawingChild(node, u"cNvSpPr", WordShapeNs).attribute(u"txBox"_s);
+    shape.textBox = kind == u"1" || kind == u"true";
     const auto text = child(findDrawingChild(node, u"txbx", WordShapeNs), u"txbxContent");
     if (!text.isNull()) {
         ShapeText box;
-        QStringList paragraphs;
-        for (auto paragraph = text.firstChildElement(); !paragraph.isNull(); paragraph = paragraph.nextSiblingElement()) {
-            if (isWord(paragraph, u"p")) {
-                QString lineText;
-                collectText(paragraph, lineText);
-                paragraphs.append(lineText);
-                for (auto run = paragraph.firstChildElement(); !run.isNull(); run = run.nextSiblingElement()) {
+        box.paragraphs.clear();
+        QList<RunSource> sources;
+        for (auto item = text.firstChildElement(); !item.isNull(); item = item.nextSiblingElement()) {
+            if (!isWord(item, u"p")) {
+                box.editable = false;
+                continue;
+            }
+            Paragraph paragraph;
+            readParagraphStyle(styles, child(item, u"pPr"), paragraph);
+            paragraph.sourceIndex = int(box.paragraphs.size());
+            // Text boxes use body runs. Complex inline objects keep their original XML.
+            const auto supported = [&] {
+                for (auto run = item.firstChildElement(); !run.isNull(); run = run.nextSiblingElement()) {
                     if (isWord(run, u"pPr"))
                         continue;
-                    if (!isWord(run, u"r")) {
-                        box.editable = false;
+                    if (isWord(run, u"hyperlink") || isWord(run, u"ins") || isWord(run, u"del"))
                         continue;
-                    }
+                    if (!isWord(run, u"r"))
+                        return false;
                     for (auto token = run.firstChildElement(); !token.isNull(); token = token.nextSiblingElement()) {
                         if (!isWord(token, u"rPr") && !isWord(token, u"t") && !isWord(token, u"tab")
                             && !isWord(token, u"br") && !isWord(token, u"cr"))
-                            box.editable = false;
+                            return false;
                     }
                 }
+                return simpleParagraph(item, styles);
+            }();
+            if (supported) {
+                paragraph.runs = readEditableRuns(item, styles, paragraph.textFormat, sources);
             } else {
                 box.editable = false;
+                paragraph.runs = readDisplayRuns(item, styles, paragraph.textFormat);
+                paragraph.runs.removeIf([](const Run &run) { return bool(run.picture); });
             }
+            box.paragraphs.append(std::move(paragraph));
         }
-        box.text = paragraphs.join(u'\n');
+        if (box.paragraphs.isEmpty())
+            box.paragraphs.append(Paragraph{});
         const auto body = findDrawingChild(node, u"bodyPr", WordShapeNs);
         const auto inset = [&](const QString &key, qreal fallback) {
             return body.hasAttribute(key) ? body.attribute(key).toLongLong() / EmuPerPixel : fallback;
         };
         box.insets = QMarginsF(inset(u"lIns"_s, box.insets.left()), inset(u"tIns"_s, box.insets.top()),
                                inset(u"rIns"_s, box.insets.right()), inset(u"bIns"_s, box.insets.bottom()));
+        const auto direction = body.attribute(u"vert"_s);
+        if (direction == u"eaVert" || direction == u"vert" || direction == u"vert270")
+            box.direction = TextBoxDirection::Vertical;
         const auto align = body.attribute(u"anchor"_s);
         if (align == u"ctr")
             box.verticalAlignment = Qt::AlignVCenter;
@@ -158,7 +164,8 @@ std::optional<GraphicShape> readShape(const QDomElement &node, const QString &ns
     return shape;
 }
 
-void writeShapeText(QDomDocument &xml, QDomElement node, const ShapeText &text)
+bool writeShapeText(QDomDocument &xml, QDomElement node, const ShapeText &text,
+                    PictureWriter &pictures, const ShapeText *before)
 {
     auto box = findDrawingChild(node, u"txbx", WordShapeNs);
     if (box.isNull()) {
@@ -170,72 +177,81 @@ void writeShapeText(QDomDocument &xml, QDomElement node, const ShapeText &text)
         content = createWord(xml, u"txbxContent");
         box.appendChild(content);
     }
-    const auto rows = text.text.split(u'\n');
-    auto existing = content.firstChildElement();
-    for (const auto &row : rows) {
-        auto paragraph = existing;
-        if (paragraph.isNull()) {
-            paragraph = createWord(xml, u"p");
-            content.appendChild(paragraph);
-        } else {
-            existing = existing.nextSiblingElement();
-        }
-        QString old;
-        collectText(paragraph, old);
-        if (old == row)
-            continue;
 
-        QList<QDomElement> runs;
-        for (auto run = paragraph.firstChildElement(); !run.isNull(); run = run.nextSiblingElement()) {
-            if (isWord(run, u"r"))
-                runs.append(run);
-        }
-        if (runs.isEmpty()) {
-            auto run = createWord(xml, u"r");
-            paragraph.appendChild(run);
-            runs.append(run);
-        }
-        qsizetype offset = 0;
-        for (qsizetype i = 0; i < runs.size(); ++i) {
-            auto run = runs.at(i);
-            QString previous;
-            collectText(run, previous);
-            qsizetype length = i + 1 == runs.size() ? row.size() - offset : qMin(previous.size(), row.size() - offset);
-            if (length > 0 && offset + length < row.size() && row.at(offset + length).isLowSurrogate())
-                --length;
-            const auto value = row.mid(offset, length);
-            offset += value.size();
-            if (value == previous)
-                continue;
-            for (auto item = run.firstChildElement(); !item.isNull();) {
-                const auto next = item.nextSiblingElement();
-                if (!isWord(item, u"rPr"))
-                    run.removeChild(item);
-                item = next;
+    QList<BlockSource> blocks;
+    QList<RunSource> runs;
+    if (before && before->editable) {
+        const Styles styles(QDomDocument{});
+        for (auto item = content.firstChildElement(); !item.isNull(); item = item.nextSiblingElement()) {
+            if (blocks.size() >= before->paragraphs.size())
+                break;
+            const auto &snapshot = before->paragraphs.at(blocks.size());
+            readEditableRuns(item, styles, {}, runs);
+            for (const auto &run : snapshot.runs) {
+                if (run.sourceIndex >= 0 && run.sourceIndex < runs.size())
+                    runs[run.sourceIndex].format = run.format;
             }
-            const auto pieces = value.split(u'\t');
-            for (qsizetype p = 0; p < pieces.size(); ++p) {
-                if (p > 0)
-                    run.appendChild(createWord(xml, u"tab"));
-                auto token = createWord(xml, u"t");
-                token.setAttribute(u"xml:space"_s, u"preserve"_s);
-                token.appendChild(xml.createTextNode(pieces.at(p)));
-                run.appendChild(token);
-            }
+            blocks.append({item, snapshot});
         }
     }
-    while (!existing.isNull()) {
-        auto next = existing.nextSiblingElement();
-        content.removeChild(existing);
-        existing = next;
+    while (!content.firstChild().isNull())
+        content.removeChild(content.firstChild());
+    QSet<int> used;
+    for (const auto &paragraph : text.paragraphs) {
+        const int index = paragraph.sourceIndex;
+        const auto *source = index >= 0 && index < blocks.size() ? &blocks.at(index) : nullptr;
+        const bool first = source && !used.contains(index);
+        if (first && paragraph == source->snapshot) {
+            content.appendChild(source->element);
+        } else {
+            const auto written = writeParagraph(xml, paragraph, source, first, runs, pictures);
+            if (written.isNull())
+                return false;
+            content.appendChild(written);
+        }
+        if (source)
+            used.insert(index);
+    }
+    if (content.firstChildElement().isNull())
+        content.appendChild(createWord(xml, u"p"));
+    return true;
+}
+
+void writeShapeTextProperties(QDomElement body, const ShapeText &text, const ShapeText *before)
+{
+    if (!before || text.insets != before->insets) {
+        body.setAttribute(u"lIns"_s, qRound64(text.insets.left() * EmuPerPixel));
+        body.setAttribute(u"tIns"_s, qRound64(text.insets.top() * EmuPerPixel));
+        body.setAttribute(u"rIns"_s, qRound64(text.insets.right() * EmuPerPixel));
+        body.setAttribute(u"bIns"_s, qRound64(text.insets.bottom() * EmuPerPixel));
+    }
+    if (!before || text.verticalAlignment != before->verticalAlignment) {
+        if (text.verticalAlignment.testFlag(Qt::AlignVCenter))
+            body.setAttribute(u"anchor"_s, u"ctr"_s);
+        else if (text.verticalAlignment.testFlag(Qt::AlignBottom))
+            body.setAttribute(u"anchor"_s, u"b"_s);
+        else
+            body.removeAttribute(u"anchor"_s);
+    }
+    if (!before || text.direction != before->direction) {
+        if (text.direction == TextBoxDirection::Vertical)
+            body.setAttribute(u"vert"_s, u"eaVert"_s);
+        else
+            body.removeAttribute(u"vert"_s);
     }
 }
 
 void writeShapeStyle(QDomDocument &xml, QDomElement properties, const QString &ns,
                      const GraphicShape &shape, const GraphicShape *before)
 {
-    if (!before) {
-        auto geometry = appendDrawing(xml, properties, ns, u"prstGeom");
+    if (!before || shape.preset != before->preset) {
+        auto geometry = findDrawingChild(properties, u"prstGeom", ns);
+        if (geometry.isNull()) {
+            geometry = xml.createElementNS(ns, u"a:prstGeom"_s);
+            properties.insertAfter(geometry, findDrawingChild(properties, u"xfrm", ns));
+        } else {
+            geometry.removeChild(findDrawingChild(geometry, u"avLst", ns));
+        }
         geometry.setAttribute(u"prst"_s, QString(ShapePresetNames.at(std::size_t(shape.preset))));
         appendDrawing(xml, geometry, ns, u"avLst");
     }

@@ -17,7 +17,7 @@ inline constexpr int TableCellMinimumHeight = QTextFormat::UserProperty + 22;
 enum class TableRowHeightRule { Auto, Minimum, Exact };
 
 namespace TableMetrics {
-enum TableEditFlag { Width = 1, Columns = 2, Alignment = 4, Header = 8, Layout = 16 };
+enum TableEditFlag { Width = 1, Columns = 2, Alignment = 4, Header = 8, Layout = 16, Indent = 32 };
 enum CellEditFlag { Height = 1, Margins = 2, Vertical = 4 };
 }
 

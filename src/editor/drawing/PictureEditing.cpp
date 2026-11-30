@@ -4,8 +4,8 @@
 #include "layout/drawing/PictureGeometry.h"
 #include "layout/drawing/ShapeGeometry.h"
 #include "ui/contextmenu/ContextMenuAppearance.h"
-#include "ui/drawing/PicturePositionDialog.h"
 #include "ui/drawing/PictureSizeDialog.h"
+#include "ui/drawing/PictureMenus.h"
 #include "ui/drawing/ShapeMenus.h"
 
 #include <QApplication>
@@ -56,12 +56,12 @@ QSizeF PagedEditor::inlinePictureLimit(const QTextCursor &cursor) const
     return limit;
 }
 
-void PagedEditor::insertPicture(QImage image, const QString &name)
+void PagedEditor::insertPicture(QImage image, const QString &name, bool select)
 {
     if (image.isNull())
         return;
     const auto size = image.deviceIndependentSize();
-    insertDrawing(Drawing{std::move(image), size, name, {}}, false);
+    insertDrawing(Drawing{std::move(image), size, name, {}}, select);
 }
 
 void PagedEditor::insertDrawing(Drawing drawing, bool select)
@@ -75,7 +75,8 @@ void PagedEditor::insertDrawing(Drawing drawing, bool select)
     auto target = m_cursor;
     if (hasSelection())
         target.setPosition(m_selection.start());
-    drawing.size = PictureGeometry::fittedSize(drawing.size, inlinePictureLimit(target));
+    if (!drawing.anchor)
+        drawing.size = PictureGeometry::fittedSize(drawing.size, inlinePictureLimit(target));
     const auto picture = std::make_shared<const Drawing>(std::move(drawing));
     auto format = target.charFormat();
     if (PictureObject::fromFormat(format)) {
@@ -103,27 +104,12 @@ void PagedEditor::setPictureWrapping(std::optional<PictureWrap> wrap, bool behin
                                         && picture->anchor->behind == behind))
         return;
 
-    const int position = m_selection.start();
     auto updated = std::make_shared<Picture>(*picture);
     if (!wrap) {
         updated->anchor.reset();
     } else {
-        if (!updated->anchor) {
-            updated->anchor = PictureAnchor{};
-            auto &anchor = *updated->anchor;
-            const auto location = m_layout.locateCursor(position);
-            const auto &page = m_layout.pages().at(location.page);
-            anchor.horizontal.offset = qBound(0.0, location.rect.left() - page.body.left(),
-                                               qMax(0.0, page.body.width() - picture->size.width()));
-            if (isInTable()) {
-                anchor.horizontal.offset = 0;
-            } else {
-                const auto lines = m_layout.linesForParagraph(position);
-                if (!lines.isEmpty() && lines.first().pageIndex == location.page)
-                    anchor.vertical.offset = location.rect.top() - lines.first().box.top();
-            }
-            anchor.distance = QMarginsF(8, 0, 8, 0);
-        }
+        if (!updated->anchor)
+            updated->anchor = pictureAnchorForSelection(*picture);
         updated->anchor->wrap = *wrap;
         updated->anchor->behind = behind;
         if (updated->shape && updated->anchor->polygon.isEmpty()
@@ -157,45 +143,51 @@ void PagedEditor::replaceSelectedPicture(const PictureRef &picture, int destinat
     cursorChanged();
 }
 
+void PagedEditor::addPictureWrappingActions(QMenu &menu)
+{
+    const auto selected = selectedPicture();
+    const auto mode = [&](const QString &label, std::optional<PictureWrap> wrap, bool behind = false) {
+        auto *action = menu.addAction(label, this, [this, wrap, behind] { setPictureWrapping(wrap, behind); });
+        action->setCheckable(true);
+        action->setChecked(selected && (wrap ? selected->anchor && selected->anchor->wrap == *wrap
+            && selected->anchor->behind == behind : !selected->anchor));
+    };
+    mode(u"嵌入型"_s, std::nullopt);
+    mode(u"四周型"_s, PictureWrap::Square);
+    mode(u"紧密型"_s, PictureWrap::Tight);
+    mode(u"穿越型"_s, PictureWrap::Through);
+    mode(u"上下型"_s, PictureWrap::TopAndBottom);
+    mode(u"衬于文字下方"_s, PictureWrap::None, true);
+    mode(u"浮于文字上方"_s, PictureWrap::None);
+}
+
 void PagedEditor::addPictureActions(QMenu &menu)
 {
-    if (const auto selected = selectedPicture(); selected && canCut()) {
-        using ContextMenuAppearance::icon;
-        auto *wrapping = menu.addMenu(icon(ContextMenuAppearance::Symbol::Wrap), u"文字环绕"_s);
-        const auto mode = [&](const QString &label, std::optional<PictureWrap> wrap, bool behind = false) {
-            auto *action = wrapping->addAction(label, this, [this, wrap, behind] { setPictureWrapping(wrap, behind); });
-            action->setCheckable(true);
-            action->setChecked(wrap ? selected->anchor && selected->anchor->wrap == *wrap
-                                               && selected->anchor->behind == behind : !selected->anchor);
-        };
-        mode(u"嵌入型"_s, std::nullopt);
-        mode(u"四周型"_s, PictureWrap::Square);
-        mode(u"紧密型"_s, PictureWrap::Tight);
-        mode(u"穿越型"_s, PictureWrap::Through);
-        mode(u"上下型"_s, PictureWrap::TopAndBottom);
-        mode(u"衬于文字下方"_s, PictureWrap::None, true);
-        mode(u"浮于文字上方"_s, PictureWrap::None);
-        menu.addSeparator();
-        if (selected->shape && selected->shape->text)
-            menu.addAction(icon(u"textBox"), u"编辑文本框文字…"_s, this, &PagedEditor::editSelectedTextBox);
-        menu.addAction(icon(u"picture"), selected->shape ? u"形状大小…"_s : u"图片大小…"_s,
-                       this, &PagedEditor::showPictureSizeDialog);
-        addPictureRotationActions(*menu.addMenu(icon(u"undo"), u"旋转与翻转"_s));
-        if (selected->shape) {
-            if (selected->shape->preset != ShapePreset::Line)
-                ShapeMenus::populatePaintMenu(*menu.addMenu(icon(u"paraShading"), u"形状填充"_s), *this, false);
-            ShapeMenus::populatePaintMenu(*menu.addMenu(icon(u"border"), u"形状轮廓"_s), *this, true);
-        }
-        if (selected->anchor) {
-            menu.addAction(icon(u"alignObjects"), selected->shape ? u"形状位置…"_s : u"图片位置…"_s, this, [this, selected] {
-                if (const auto anchor = editPicturePosition(this, *selected->anchor); anchor && anchor != selected->anchor) {
-                    auto updated = std::make_shared<Picture>(*selected);
-                    updated->anchor = anchor;
-                    replaceSelectedPicture(updated);
-                }
-            });
-        }
+    const auto selected = selectedPicture();
+    if (!selected || !canCut())
+        return;
+    using ContextMenuAppearance::icon;
+    addPictureWrappingActions(*menu.addMenu(icon(ContextMenuAppearance::Symbol::Wrap), u"文字环绕"_s));
+    menu.addSeparator();
+    if (selected->shape && selected->shape->preset != ShapePreset::Line) {
+        auto *text = menu.addAction(icon(u"textBox"), selected->shape->text ? u"编辑文字"_s : u"添加文字"_s,
+                                    this, &PagedEditor::editSelectedTextBox);
+        text->setEnabled(!selected->shape->text || selected->shape->text->editable);
     }
+    menu.addAction(icon(u"picture"), selected->shape ? u"形状大小…"_s : u"图片大小…"_s,
+                   this, &PagedEditor::showPictureSizeDialog);
+    addPictureRotationActions(*menu.addMenu(icon(u"undo"), u"旋转与翻转"_s));
+    if (selected->shape) {
+        if (selected->shape->preset != ShapePreset::Line)
+            ShapeMenus::populatePaintMenu(*menu.addMenu(icon(u"paraShading"), u"形状填充"_s), *this, false);
+        ShapeMenus::populatePaintMenu(*menu.addMenu(icon(u"border"), u"形状轮廓"_s), *this, true);
+    } else {
+        menu.addAction(icon(u"picture"), u"更改图片…"_s, this, [this] { PictureMenus::replaceImage(*this); });
+        menu.addAction(u"替代文字…"_s, this, [this] { PictureMenus::editDescription(*this); });
+    }
+    if (selected->anchor)
+        menu.addAction(icon(u"alignObjects"), selected->shape ? u"形状位置…"_s : u"图片位置…"_s,
+                       this, &PagedEditor::showPicturePositionDialog);
 }
 
 int PagedEditor::pictureAt(QPointF point, bool includeBehind) const
@@ -205,24 +197,36 @@ int PagedEditor::pictureAt(QPointF point, bool includeBehind) const
         return -1;
     const int page = pageAtViewportY(point.y());
     const auto local = (point - pageOrigin(page)) / scale();
+    const auto selected = selectedPicture();
+    if (selected && selected->shape) {
+        const auto location = selectedPictureLocation();
+        if (location && location->page == page && (location->clip.isNull() || location->clip.contains(local))
+            && PictureHandles::onFrame(point, toViewport({page, location->rect}), selected->rotation))
+            return m_selection.start();
+    }
     const auto contains = [&](const QRectF &rect, const Drawing &drawing) {
-        auto point = PictureGeometry::rotationAround(rect.center(), -drawing.rotation).map(local);
-        if (!drawing.shape || drawing.shape->preset != ShapePreset::Line)
+        const auto transform = ShapeTextLayout::drawingTransform(rect, drawing.rotation,
+            drawing.flipHorizontal, drawing.flipVertical);
+        const auto point = transform.inverted().map(local);
+        if (!drawing.shape)
             return rect.contains(point);
-        if (drawing.flipHorizontal)
-            point.setX(2 * rect.center().x() - point.x());
-        if (drawing.flipVertical)
-            point.setY(2 * rect.center().y() - point.y());
+        const qreal hitWidth = qMax(drawing.shape->outlineWidth, 8 / scale());
+        const qreal padding = hitWidth / 2;
+        if (!rect.adjusted(-padding, -padding, padding, padding).contains(point))
+            return false;
+        const auto path = ShapeGeometry::path(drawing.shape->preset, rect);
+        if (drawing.shape->preset != ShapePreset::Line && path.contains(point))
+            return true;
         QPainterPathStroker hit;
-        hit.setWidth(qMax(drawing.shape->outlineWidth, 10 / scale()));
-        return hit.createStroke(ShapeGeometry::path(ShapePreset::Line, rect)).contains(point);
+        hit.setWidth(hitWidth);
+        return hit.createStroke(path).contains(point);
     };
     const auto &pictures = pages.at(page).pictures;
     const auto floatingAt = [&](bool behind) {
         for (auto it = pictures.crbegin(); it != pictures.crend(); ++it) {
             if (it->picture->anchor->behind != behind)
                 continue;
-            if (behind && !includeBehind && (it->position != m_selection.start() || selectedPicture() != it->picture))
+            if (behind && !includeBehind && (it->position != m_selection.start() || selected != it->picture))
                 continue;
             if ((it->clip.isNull() || it->clip.contains(local)) && contains(it->rect, *it->picture))
                 return it->position;
@@ -294,12 +298,22 @@ void PagedEditor::showPictureSizeDialog()
 void PagedEditor::addPictureRotationActions(QMenu &menu)
 {
     const auto command = [&](const QString &label, PictureTransform operation) {
-        menu.addAction(label, this, [this, operation] { transformPicture(operation); });
+        return menu.addAction(label, this, [this, operation] { transformPicture(operation); });
+    };
+    const auto flip = [&](const QString &label, PictureTransform operation, bool Picture::*property) {
+        auto *action = command(label, operation);
+        action->setCheckable(true);
+        const auto sync = [this, action, property] {
+            const auto selected = selectedPicture();
+            action->setChecked(selected && selected.get()->*property);
+        };
+        sync();
+        connect(&menu, &QMenu::aboutToShow, action, sync);
     };
     command(u"向右旋转 90°"_s, PictureTransform::RotateRight);
     command(u"向左旋转 90°"_s, PictureTransform::RotateLeft);
-    command(u"水平翻转"_s, PictureTransform::FlipHorizontal);
-    command(u"垂直翻转"_s, PictureTransform::FlipVertical);
+    flip(u"水平翻转"_s, PictureTransform::FlipHorizontal, &Picture::flipHorizontal);
+    flip(u"垂直翻转"_s, PictureTransform::FlipVertical, &Picture::flipVertical);
     menu.addSeparator();
     command(u"重置旋转与翻转"_s, PictureTransform::Reset);
 }
@@ -344,14 +358,16 @@ void PagedEditor::transformPicture(PictureTransform operation)
         replaceSelectedPicture(updated);
 }
 
-void PagedEditor::updatePictureCursor(QPointF point)
+void PagedEditor::updatePointerCursor(QPointF point)
 {
-    if (m_formatPainterActive) {
+    if (m_formatPainterActive || m_shapeDraw) {
         viewport()->setCursor(Qt::CrossCursor);
         return;
     }
     auto shape = Qt::IBeamCursor;
-    if (m_pictureDrag) {
+    if (m_tableResize) {
+        shape = m_tableResize->guide.edge == DocumentLayout::TableResizeEdge::Row ? Qt::SizeVerCursor : Qt::SizeHorCursor;
+    } else if (m_pictureDrag) {
         if (const auto handle = m_pictureDrag->handle)
             shape = *handle == PictureHandle::Rotate ? Qt::ClosedHandCursor
                                                     : PictureHandles::cursorShape(*handle, m_pictureDrag->rotation);
@@ -366,12 +382,20 @@ void PagedEditor::updatePictureCursor(QPointF point)
             }
         }
         if (shape == Qt::IBeamCursor) {
-            if (const int position = pictureAt(point); position >= 0) {
-                auto range = m_cursor;
-                range.setPosition(position);
-                range.setPosition(position + 1, QTextCursor::KeepAnchor);
-                if (editableRange(range))
-                    shape = Qt::SizeAllCursor;
+            const int position = pictureAt(point);
+            if (position >= 0) {
+                const auto selected = selectedPicture();
+                const auto location = m_shapeTextEdit && m_shapeTextEdit->position == position
+                    ? selectedPictureLocation() : std::nullopt;
+                if (!selected || !location || !shapeTextAreaAt(*selected, *location, point)) {
+                    auto range = m_cursor;
+                    range.setPosition(position);
+                    range.setPosition(position + 1, QTextCursor::KeepAnchor);
+                    if (editableRange(range))
+                        shape = Qt::SizeAllCursor;
+                }
+            } else if (const auto guide = tableResizeAt(point)) {
+                shape = guide->edge == DocumentLayout::TableResizeEdge::Row ? Qt::SizeVerCursor : Qt::SizeHorCursor;
             }
         }
     }
@@ -445,7 +469,14 @@ void PagedEditor::finishPictureDrag(QPointF point, Qt::KeyboardModifiers modifie
     updatePictureDrag(point, modifiers);
     const auto drag = std::exchange(m_pictureDrag, {});
     m_pictureScroll.stop();
-    if (!drag || !drag->moved || !canCut() || selectedPicture() != drag->picture) {
+    if (!drag || !canCut() || selectedPicture() != drag->picture) {
+        viewport()->update();
+        return;
+    }
+    if (!drag->moved) {
+        if (!drag->handle && drag->picture->shape && drag->picture->shape->text
+            && shapeTextAreaAt(*drag->picture, drag->location, point))
+            startShapeTextEditing(m_selection.start(), point);
         viewport()->update();
         return;
     }
@@ -480,13 +511,17 @@ void PagedEditor::finishPictureDrag(QPointF point, Qt::KeyboardModifiers modifie
 
 void PagedEditor::drawPictureControls(QPainter &painter) const
 {
+    if (m_shapeDraw)
+        return;
     if (m_pictureDrag && m_pictureDrag->moved) {
         const auto &drag = *m_pictureDrag;
         const auto rect = toViewport({drag.handle ? drag.location.page : drag.previewPage, drag.preview});
         if (!drag.handle) {
             painter.save();
             painter.setOpacity(0.55);
-            PictureGeometry::paint(painter, rect, *drag.picture);
+            painter.translate(pageOrigin(drag.previewPage));
+            painter.scale(scale(), scale());
+            PictureGeometry::paint(painter, drag.preview, *drag.picture);
             painter.restore();
         }
         PictureHandles::paint(painter, rect, drag.rotation);

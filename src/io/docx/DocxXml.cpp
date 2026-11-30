@@ -128,4 +128,12 @@ void setAttr(QDomElement &element, QStringView name, const QString &value)
         element.setAttributeNS(elementNamespace(element), (prefix.isEmpty() ? u"w"_s : prefix.toString()) + u':' + name, value);
 }
 
+bool isTrackChangeElement(const QDomElement &node)
+{
+    const auto qualified = node.tagName();
+    const auto name = localName(qualified);
+    return (name == u"ins" || name == u"del" || name == u"moveFrom" || name == u"moveTo"
+            || name.endsWith(u"PrChange")) && isWord(node, name);
+}
+
 }
