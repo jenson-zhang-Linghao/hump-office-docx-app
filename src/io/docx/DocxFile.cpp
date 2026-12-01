@@ -243,6 +243,7 @@ struct DocxFile::Data
     QString mainPart = MainPart;
     QDomDocument document;
     QDomDocument styles;
+    bool implicitStyles = false;
     QHash<QString, GalleryStyle> addedStyles;
     QSet<int> addedNumbering;
     QList<BlockSource> blocks;
@@ -434,7 +435,8 @@ bool DocxFile::updateBand(const QString &part, const QTextDocument &document)
         const auto restored = restoreBandFields(*paragraph, fields, usedFields);
         if (!restored)
             return false;
-        auto node = writeParagraph(xml, *restored, source, !used.contains(index), runs, pictures);
+        auto node = writeParagraph(xml, *restored, source, !used.contains(index), runs, pictures,
+                                   styles.model.paragraphDefaults);
         if (node.isNull())
             return false;
         auto runNode = node.firstChildElement();
@@ -476,12 +478,18 @@ int DocxFile::bandRevision() const { return m_data->bandRevision; }
 
 void DocxFile::markBandsSaved() { m_data->bandsModified = false; }
 
+static QString ensureDocumentPart(DocxPackage &parts, const QString &source, const QString &type, bool strict);
+static QDomDocument wordDefaultStyles(const QString &ns);
+
 DocxFile::DocxFile() : m_data(std::make_unique<Data>())
 {
     m_data->parts.insert(u"[Content_Types].xml"_s, DefaultContentTypes);
     m_data->parts.insert(u"_rels/.rels"_s, DefaultRelationships);
     m_data->parts.insert(MainPart, DefaultDocument);
     readXml(m_data->document, DefaultDocument);
+    m_data->styles = wordDefaultStyles(elementNamespace(m_data->document.documentElement()));
+    const auto part = ensureDocumentPart(m_data->parts, MainPart, u"styles"_s, false);
+    m_data->parts.insert(part, m_data->styles.toByteArray(-1));
     m_data->readModel();
 }
 
@@ -501,8 +509,12 @@ bool DocxFile::open(const QString &path, QString &error)
         return false;
     }
     const auto styles = readRelationships(incoming->parts, incoming->mainPart).find(u"styles"_s);
-    if (!styles.isEmpty())
+    if (styles.isEmpty() || !incoming->parts.contains(styles)) {
+        incoming->styles = wordDefaultStyles(elementNamespace(incoming->document.documentElement()));
+        incoming->implicitStyles = true;
+    } else {
         readXml(incoming->styles, incoming->parts.value(styles).readAll());
+    }
     for (auto it = incoming->parts.cbegin(); it != incoming->parts.cend(); ++it)
         incoming->hasSignatures |= it.key().startsWith(u"_xmlsignatures/");
     incoming->readModel();
@@ -549,6 +561,10 @@ void DocxFile::Data::readModel()
         return entry->find(type, id);
     };
     Styles styleReader(styles);
+    const auto defaults = child(styles.documentElement(), u"docDefaults");
+    const auto defaultRun = child(child(defaults, u"rPrDefault"), u"rPr");
+    model.settings.useDefaultWordFontMetrics = child(defaultRun, u"rFonts").isNull()
+        && relationship(mainPart, u"theme"_s).isEmpty();
     styleReader.noteNumber = [&noteNumbers](NoteKind kind, int id) { return noteNumbers.at(int(kind)).value(id, id); };
     for (const auto kind : {NoteKind::Footnote, NoteKind::Endnote}) {
         QDomDocument noteXml;
@@ -836,6 +852,26 @@ static QDomDocument readOrCreatePart(const QByteArray &bytes, const QString &ns,
     QDomDocument xml;
     if (!readXml(xml, bytes))
         xml.appendChild(xml.createElementNS(ns, u"w:"_s + tag));
+    return xml;
+}
+
+static QDomDocument wordDefaultStyles(const QString &ns)
+{
+    auto xml = readOrCreatePart({}, ns, u"styles"_s);
+    auto root = xml.documentElement();
+    auto defaults = createWord(xml, u"docDefaults");
+    auto paragraphDefaults = createWord(xml, u"pPrDefault");
+    auto properties = createWord(xml, u"pPr");
+    auto spacing = createWord(xml, u"spacing");
+    // Match the paragraph defaults in Word's Normal template.
+    setAttr(spacing, u"before", u"0"_s);
+    setAttr(spacing, u"after", u"160"_s);
+    setAttr(spacing, u"line", u"278"_s);
+    setAttr(spacing, u"lineRule", u"auto"_s);
+    properties.appendChild(spacing);
+    paragraphDefaults.appendChild(properties);
+    defaults.appendChild(paragraphDefaults);
+    root.appendChild(defaults);
     return xml;
 }
 
@@ -1142,7 +1178,8 @@ int DocxFile::defineNumbering(QHash<int, NumberingLevel> levels, const QString &
     return id;
 }
 
-static void writeGeneratedStyles(QDomDocument &xml, const QHash<QString, GalleryStyle> &styles, PictureWriter &pictures)
+static void writeGeneratedStyles(QDomDocument &xml, const QHash<QString, GalleryStyle> &styles,
+                                 const QTextBlockFormat &paragraphDefaults, PictureWriter &pictures)
 {
     auto root = xml.documentElement();
     auto ids = styles.keys();
@@ -1156,12 +1193,13 @@ static void writeGeneratedStyles(QDomDocument &xml, const QHash<QString, Gallery
         if (!preset.character)
             element.appendChild(createWord(xml, u"qFormat"));
         Paragraph appearance;
-        appearance.format = preset.paragraphFormat();
+        appearance.format = paragraphDefaults;
+        appearance.format.merge(preset.paragraphFormat());
         Run run;
         run.text = u" "_s;
         run.format = preset.textFormat();
         appearance.runs.append(run);
-        const auto block = writeParagraph(xml, appearance, nullptr, false, {}, pictures);
+        const auto block = writeParagraph(xml, appearance, nullptr, false, {}, pictures, paragraphDefaults);
         const auto paragraph = child(block, u"pPr");
         if (!preset.character && !paragraph.isNull())
             element.appendChild(paragraph);
@@ -1304,6 +1342,7 @@ bool DocxFile::save(const QString &path, const QTextDocument &document, QString 
         const bool firstUse = source && !used.contains(index);
         const bool unchanged = firstUse && source->snapshot.format == paragraph.format
             && source->snapshot.runs == paragraph.runs && source->snapshot.styleId == paragraph.styleId
+            && (!paragraph.runs.isEmpty() || source->snapshot.textFormat.fontPointSize() == paragraph.textFormat.fontPointSize())
             && source->snapshot.numbering == paragraph.numbering && source->snapshot.endsSection == paragraph.endsSection;
         const bool protectedContent = source && source->protectedContent;
         if (protectedContent && !unchanged)
@@ -1318,7 +1357,8 @@ bool DocxFile::save(const QString &path, const QTextDocument &document, QString 
             for (const auto &id : run.format.property(DocumentBlock::CommentIds).toStringList())
                 rewrittenComments.insert(id.toInt());
         }
-        return {markCover(paragraph, writeParagraph(xml, paragraph, source, firstUse, runs, pictures)), {}};
+        return {markCover(paragraph, writeParagraph(xml, paragraph, source, firstUse, runs, pictures,
+                                                  data.model.styles.paragraphDefaults)), {}};
     };
     qsizetype sectionIndex = 0;
     bool unchanged = true;
@@ -1498,8 +1538,9 @@ bool DocxFile::save(const QString &path, const QTextDocument &document, QString 
     }
     if (!data.addedStyles.isEmpty()) {
         const auto part = ensureDocumentPart(output, data.mainPart, u"styles"_s, ns == StrictWordNs);
-        auto styles = readOrCreatePart(output.value(part).readAll(), ns, u"styles"_s);
-        writeGeneratedStyles(styles, data.addedStyles, pictures);
+        auto styles = data.implicitStyles ? data.styles.cloneNode(true).toDocument()
+                                         : readOrCreatePart(output.value(part).readAll(), ns, u"styles"_s);
+        writeGeneratedStyles(styles, data.addedStyles, data.model.styles.paragraphDefaults, pictures);
         output.insert(part, styles.toByteArray(-1));
     }
     if (!data.addedNumbering.isEmpty()) {

@@ -1,15 +1,19 @@
 #include "layout/DocumentLayout.h"
 #include "model/inline/InlineTypography.h"
 #include "model/review/Revision.h"
+#include "editor/qt/DocumentAdapter.h"
 #include "editor/qt/DocumentBlock.h"
 #include "editor/qt/PictureObject.h"
 #include "layout/table/TableLayout.h"
 
+#include <QFontDatabase>
 #include <QPaintDevice>
 #include <QStringList>
 #include <utility>
 
 namespace {
+constexpr qreal EastAsianLeading = 83.0 / 64.0;
+
 enum class CharacterKind { Other, EastAsian, EastAsianPunctuation, Letter, Number, Mark };
 
 CharacterKind characterKind(char32_t code)
@@ -88,14 +92,98 @@ bool isSameParagraphStyle(const QTextBlock &left, const QTextBlock &right)
             == right.blockFormat().stringProperty(DocumentBlock::ParagraphStyle);
 }
 
+bool usesAutomaticLineHeight(const QTextBlockFormat &format)
+{
+    return format.lineHeightType() == QTextBlockFormat::SingleHeight
+        || format.lineHeightType() == QTextBlockFormat::ProportionalHeight;
 }
 
-bool DocumentLayout::needsSectionProjection(const QTextBlock &block)
+}
+
+qreal DocumentLayout::defaultWordLineHeight(const QTextBlock &block) const
+{
+    if (!m_body.rootFrame()->frameFormat().boolProperty(DocumentAdapter::DefaultWordFontMetrics)
+        || block.blockFormat().boolProperty(DocumentBlock::TableSeparator))
+        return 0;
+
+    const auto points = [this](const QTextCharFormat &format) -> qreal {
+        if (format.objectType() != QTextFormat::NoObject || !format.fontFamilies().toStringList().isEmpty()
+            || format.hasProperty(QTextFormat::FontPixelSize) || format.intProperty(InlineTypography::Kind) != 0
+            || format.verticalAlignment() != QTextCharFormat::AlignNormal)
+            return 0;
+        return format.fontPointSize() > 0 ? format.fontPointSize() : m_body.defaultFont().pointSizeF();
+    };
+    qreal size = block.length() == 1 ? points(block.charFormat()) : 0;
+    for (auto piece = block.begin(); !piece.atEnd(); ++piece) {
+        const auto format = piece.fragment().charFormat();
+        if (const auto picture = PictureObject::fromFormat(format); picture && (picture->anchor || picture->hidden))
+            continue;
+        const auto runSize = points(format);
+        if (runSize <= 0 || (size > 0 && size != runSize))
+            return 0;
+        size = runSize;
+    }
+    // Chinese Word uses DengXian for both Latin and East Asian text when
+    // the document has no font defaults. Reserve its advance even when
+    // Qt draws with a substitute, without changing the stored line rule.
+    constexpr qreal dengXianEmHeight = (1659.0 + 475.0) / 2048.0;
+    return size * (96.0 / 72.0) * dengXianEmHeight * EastAsianLeading;
+}
+
+bool DocumentLayout::isEastAsianFont(const QString &family) const
+{
+    if (family.isEmpty())
+        return false;
+    const auto cached = m_eastAsianFonts.constFind(family);
+    if (cached != m_eastAsianFonts.cend())
+        return *cached;
+    const auto systems = QFontDatabase::writingSystems(family);
+    const bool eastAsian = systems.contains(QFontDatabase::SimplifiedChinese)
+        || systems.contains(QFontDatabase::TraditionalChinese)
+        || systems.contains(QFontDatabase::Japanese)
+        || systems.contains(QFontDatabase::Korean);
+    m_eastAsianFonts.insert(family, eastAsian);
+    return eastAsian;
+}
+
+bool DocumentLayout::usesEastAsianLineHeight(const QTextBlock &block) const
+{
+    bool hasText = false;
+    for (auto piece = block.begin(); !piece.atEnd(); ++piece) {
+        const auto fragment = piece.fragment();
+        const auto format = fragment.charFormat();
+        if (const auto picture = PictureObject::fromFormat(format)) {
+            if (!picture->anchor && !picture->hidden)
+                return false;
+            continue;
+        }
+        if (format.objectType() != QTextFormat::NoObject || format.intProperty(InlineTypography::Kind) != 0)
+            return false;
+        const auto family = format.fontFamilies().toStringList().value(0, m_body.defaultFont().family());
+        const auto text = fragment.text();
+        bool hasEastAsianGlyph = isEastAsianFont(family);
+        if (!hasEastAsianGlyph) {
+            // Qt can use an East Asian fallback face when the requested
+            // family lacks these glyphs or is unavailable on this system.
+            for (int offset = 0; offset < text.size() && !hasEastAsianGlyph;)
+                hasEastAsianGlyph = isEastAsian(characterKind(text, offset));
+        }
+        if (!hasEastAsianGlyph && !text.trimmed().isEmpty())
+            return false;
+        hasText |= hasEastAsianGlyph;
+    }
+    return hasText || (block.length() == 1
+        && isEastAsianFont(block.charFormat().fontFamilies().toStringList().value(0, m_body.defaultFont().family())));
+}
+
+bool DocumentLayout::needsSectionProjection(const QTextBlock &block) const
 {
     const bool protectedBlock = DocumentBlock::isProtected(block);
     const auto format = block.blockFormat();
     if (!protectedBlock && (format.boolProperty(DocumentBlock::ContextualSpacing)
-                           || format.intProperty(DocumentBlock::FirstLineChars) != 0))
+                           || format.intProperty(DocumentBlock::FirstLineChars) != 0
+                           || (usesAutomaticLineHeight(format)
+                               && (defaultWordLineHeight(block) > 0 || usesEastAsianLineHeight(block)))))
         return true;
     const MixedSpacing spacing(format);
     auto previous = CharacterKind::Other;
@@ -127,6 +215,16 @@ bool DocumentLayout::needsSectionProjection(const QTextBlock &block)
 QTextBlockFormat DocumentLayout::displayBlockFormat(const QTextBlock &block) const
 {
     auto format = block.blockFormat();
+    if (!DocumentBlock::isProtected(block) && usesAutomaticLineHeight(format)) {
+        const auto height = defaultWordLineHeight(block);
+        if (height > 0) {
+            format.setLineHeight(format.lineHeight(height), QTextBlockFormat::FixedHeight);
+        } else if (usesEastAsianLineHeight(block)) {
+            // Keep Word's extra East Asian leading in the layout.
+            const auto height = format.lineHeight(100);
+            format.setLineHeight(height * EastAsianLeading, QTextBlockFormat::ProportionalHeight);
+        }
+    }
     if (format.boolProperty(DocumentBlock::ContextualSpacing)) {
         if (isSameParagraphStyle(block.previous(), block))
             format.setTopMargin(0);

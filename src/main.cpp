@@ -1,7 +1,9 @@
 #include "ui/window/MainWindow.h"
 
 #include <QApplication>
+#include <QIcon>
 
+// HumpWord 桌面程序入口，张劲涛（zhangjintao）。
 int main(int argc, char *argv[])
 {
     QApplication app(argc, argv);
@@ -9,6 +11,7 @@ int main(int argc, char *argv[])
     app.setApplicationDisplayName(QStringLiteral("HumpWord"));
     app.setApplicationVersion(QStringLiteral("0.1.0"));
     app.setOrganizationName(QStringLiteral("humpk-office"));
+    app.setWindowIcon(QIcon(QStringLiteral(":/app/HumpWord.png")));
 
     MainWindow window;
     window.show();

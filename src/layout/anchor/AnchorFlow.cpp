@@ -67,7 +67,8 @@ QList<Insertion> reflow(const QTextBlock &block, const QRectF &origin, const QRe
     const qreal left = origin.left();
     const qreal right = origin.right();
     const qreal height = qMax(1.0, first.height());
-    const qreal step = block.layout()->lineCount() > 1
+    const bool fixedHeight = format.lineHeightType() == QTextBlockFormat::FixedHeight;
+    const qreal step = !fixedHeight && block.layout()->lineCount() > 1
         ? qBound(height / 2, block.layout()->lineAt(1).y() - first.y(), height * 5)
         : qMax(1.0, format.lineHeight(height));
     const qreal minimumSpan = qMax(12.0, QFontMetricsF(font, &device).averageCharWidth() * 2);
@@ -94,8 +95,15 @@ QList<Insertion> reflow(const QTextBlock &block, const QRectF &origin, const QRe
                     bottom = qMax(bottom, box.bottom());
             }
             const auto skip = qMax(step, qMin(bottom, limit) - y);
-            result.append({offset, 0, skip, true});
-            y += skip + first.descent();
+            if (fixedHeight) {
+                // A tall inline spacer cannot expand a fixed-height line.
+                const int lines = qCeil(skip / step);
+                result.append({offset, 0, 0, lines});
+                y += lines * step;
+            } else {
+                result.append({offset, 0, skip, 1});
+                y += skip + first.descent();
+            }
             affected = true;
             continue;
         }
@@ -115,7 +123,7 @@ QList<Insertion> reflow(const QTextBlock &block, const QRectF &origin, const QRe
                 break;
         }
         if (offset < text.size() && text.at(offset - 1) != QChar::LineSeparator)
-            result.append({offset, 0, 0, true});
+            result.append({offset, 0, 0, 1});
         y += step;
     }
     shape.endLayout();
@@ -134,8 +142,8 @@ void insert(QTextCursor &cursor, const Insertion &insertion)
         gap.setProperty(GapSize, QSizeF(insertion.width, insertion.height));
         cursor.insertText(QString(QChar::ObjectReplacementCharacter), gap);
     }
-    if (insertion.lineBreak)
-        cursor.insertText(QString(QChar::LineSeparator), QTextCharFormat{});
+    if (insertion.lineBreaks > 0)
+        cursor.insertText(QString(insertion.lineBreaks, QChar::LineSeparator), QTextCharFormat{});
 }
 
 }

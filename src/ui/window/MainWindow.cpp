@@ -430,6 +430,18 @@ MainWindow::MainWindow() : m_editor(new PagedEditor(this)), m_file(std::make_uni
 
     m_documentStatus = new DocumentStatusBar(*m_editor, this);
     setStatusBar(m_documentStatus);
+    connect(m_documentStatus, &DocumentStatusBar::easterEggRequested, this, [this] {
+        auto *thanks = new QMessageBox(QMessageBox::Information, u"HumpWord · 彩蛋"_s,
+            u"你找到了 HumpWord 的彩蛋！"_s, QMessageBox::Ok, this);
+        thanks->setObjectName(u"humpWordThanks"_s);
+        thanks->setTextFormat(Qt::PlainText);
+        thanks->setInformativeText(
+            u"感谢大家使用 HumpWord，也感谢每一位分享建议和反馈的朋友。\n\n"
+            u"张劲涛（zhangjintao）\nQQ：770932122"_s);
+        thanks->button(QMessageBox::Ok)->setText(u"确定"_s);
+        thanks->setAttribute(Qt::WA_DeleteOnClose);
+        thanks->open();
+    });
     auto *exitFocus = new QPushButton(u"退出专注"_s, m_editor->viewport());
     exitFocus->setObjectName(u"exitFocusView"_s);
     exitFocus->setToolTip(u"退出专注（Esc）"_s);

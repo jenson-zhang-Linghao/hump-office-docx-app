@@ -130,6 +130,10 @@ private slots:
     void opensHomeListGalleries();
     void opensLatestRequestedDocument();
     void editsParagraphSettingsAndReopens();
+    void laysOutWordParagraphDefaults();
+    void keepsWordDefaultSpacingAcrossScripts_data();
+    void keepsWordDefaultSpacingAcrossScripts();
+    void keepsEmptyParagraphFontSize();
     void opensReadableFontMenus();
     void readsLocalizedFontFamilyNames();
     void showsChineseFontNamesWithoutRenamingDocumentFonts();
@@ -5211,6 +5215,161 @@ void WordRegressionTests::editsParagraphSettingsAndReopens()
     }
 }
 
+void WordRegressionTests::laysOutWordParagraphDefaults()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const auto path = directory.filePath(u"spacing.docx"_s);
+    QString error;
+    DocxFile file;
+    PagedEditor editor;
+    editor.load(file);
+    QVERIFY2(file.save(path, editor.document(), error), qPrintable(error));
+    ZipPackage parts;
+    QVERIFY2(readZip(path, parts, error), qPrintable(error));
+    QVERIFY(parts.value(u"word/_rels/document.xml.rels"_s).contains("Target=\"styles.xml\""));
+    QVERIFY(parts.value(u"word/styles.xml"_s).contains("w:line=\"278\""));
+
+    parts.remove(u"word/_rels/document.xml.rels"_s);
+    parts.remove(u"word/styles.xml"_s);
+    auto &contentTypes = parts[u"[Content_Types].xml"_s];
+    QDomDocument types;
+    QVERIFY(types.setContent(contentTypes));
+    const auto root = types.documentElement();
+    for (auto entry = root.firstChildElement(); !entry.isNull(); entry = entry.nextSiblingElement()) {
+        if (entry.attribute(u"PartName"_s) == u"/word/styles.xml") {
+            entry.parentNode().removeChild(entry);
+            break;
+        }
+    }
+    contentTypes = types.toByteArray();
+    parts[u"word/document.xml"_s] = R"(<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:rPr><w:rFonts w:ascii="Arial"/><w:sz w:val="44"/></w:rPr><w:t>&#x4e2d;&#x6587;</w:t></w:r></w:p>
+    <w:p><w:r><w:rPr><w:rFonts w:ascii="Arial"/><w:sz w:val="44"/></w:rPr><w:t>&#x4e2d;&#x6587;</w:t></w:r></w:p>
+    <w:p><w:pPr><w:spacing w:after="0" w:line="400" w:lineRule="exact"/></w:pPr><w:r><w:t>Fixed</w:t></w:r></w:p>
+  </w:body>
+</w:document>)";
+    QVERIFY2(writeZip(path, parts, error), qPrintable(error));
+    QVERIFY2(file.open(path, error), qPrintable(error));
+    editor.load(file);
+    const auto &body = editor.document();
+    const auto first = body.firstBlock().blockFormat();
+    QCOMPARE(first.topMargin(), 0.0);
+    QCOMPARE(first.bottomMargin(), 160.0 / 15);
+    QCOMPARE(first.lineHeightType(), QTextBlockFormat::ProportionalHeight);
+    QCOMPARE(first.lineHeight(), 278.0 * 100 / 240);
+    QCOMPARE(body.lastBlock().blockFormat().bottomMargin(), 0.0);
+    QCOMPARE(body.lastBlock().blockFormat().lineHeightType(), QTextBlockFormat::FixedHeight);
+
+    QImage device(1, 1, QImage::Format_ARGB32);
+    device.setDotsPerMeterX(3780);
+    device.setDotsPerMeterY(3780);
+    DocumentLayout layout(editor.document(), device);
+    layout.setSections(file.sections());
+    const auto firstLine = layout.linesForParagraph(0).first();
+    const auto secondLine = layout.linesForParagraph(body.firstBlock().next().position()).first();
+    const qreal expected = firstLine.box.height() * 278.0 / 240 * 83.0 / 64 + first.bottomMargin();
+    QVERIFY(qAbs(secondLine.baseline - firstLine.baseline - expected) < 2.0);
+
+    editor.applyGalleryStyle({u"NoSpacing", u"No Spacing", u"无间隔"});
+    QVERIFY2(file.save(path, body, error), qPrintable(error));
+    QVERIFY2(file.open(path, error), qPrintable(error));
+    editor.load(file);
+    QCOMPARE(body.firstBlock().blockFormat().bottomMargin(), 0.0);
+    QCOMPARE(body.firstBlock().blockFormat().lineHeight(), 100.0);
+    QCOMPARE(body.firstBlock().next().blockFormat().lineHeight(), first.lineHeight());
+}
+
+void WordRegressionTests::keepsWordDefaultSpacingAcrossScripts_data()
+{
+    QTest::addColumn<qreal>("points");
+    QTest::addColumn<qreal>("expectedAdvance");
+    QTest::newRow("default-11pt") << 11.0 << 25.28;
+    QTest::newRow("14pt") << 14.0 << 29.88;
+    QTest::newRow("22pt") << 22.0 << 42.60;
+}
+
+void WordRegressionTests::keepsWordDefaultSpacingAcrossScripts()
+{
+    QFETCH(qreal, points);
+    QFETCH(qreal, expectedAdvance);
+    DocxFile file;
+    PagedEditor editor;
+    editor.load(file);
+    QTextCursor cursor(&editor.document());
+    QTextCharFormat font;
+    if (points != 11.0)
+        font.setFontPointSize(points);
+    cursor.insertText(u"中文"_s, font);
+    for (const auto text : {u"English", u"中英文 mixed", u"中文"}) {
+        cursor.insertBlock();
+        cursor.insertText(QStringView(text).toString(), font);
+    }
+
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    QString error;
+    const auto path = directory.filePath(u"mixed-spacing.docx"_s);
+    QVERIFY2(file.save(path, editor.document(), error), qPrintable(error));
+    QVERIFY2(file.open(path, error), qPrintable(error));
+    editor.load(file);
+
+    QImage device(1, 1, QImage::Format_ARGB32);
+    device.setDotsPerMeterX(3780);
+    device.setDotsPerMeterY(3780);
+    DocumentLayout layout(editor.document(), device);
+    layout.setSections(file.sections());
+    qreal previousBaseline = 0;
+    for (auto block = editor.document().firstBlock(); block.isValid(); block = block.next()) {
+        QCOMPARE(block.blockFormat().lineHeightType(), QTextBlockFormat::ProportionalHeight);
+        const auto lines = layout.linesForParagraph(block.position());
+        QCOMPARE(lines.size(), 1);
+        const auto baseline = lines.first().baseline;
+        if (previousBaseline > 0) {
+            const auto advanceInPoints = (baseline - previousBaseline) * 72 / 96;
+            QVERIFY2(qAbs(advanceInPoints - expectedAdvance) < 0.35, qPrintable(QString::number(advanceInPoints)));
+        }
+        previousBaseline = baseline;
+    }
+}
+
+void WordRegressionTests::keepsEmptyParagraphFontSize()
+{
+    DocxFile file;
+    PagedEditor editor;
+    editor.load(file);
+    QTextCharFormat size;
+    size.setFontPointSize(22);
+    editor.formatText(size);
+    QTest::keyClick(&editor, Qt::Key_Return);
+    QCOMPARE(editor.document().blockCount(), 2);
+    QCOMPARE(editor.document().firstBlock().charFormat().fontPointSize(), 22);
+    QCOMPARE(editor.document().lastBlock().charFormat().fontPointSize(), 22);
+
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const auto path = directory.filePath(u"empty-paragraph-spacing.docx"_s);
+    QString error;
+    QVERIFY2(file.save(path, editor.document(), error), qPrintable(error));
+    QVERIFY2(file.open(path, error), qPrintable(error));
+    editor.load(file);
+    QCOMPARE(editor.document().firstBlock().charFormat().fontPointSize(), 22);
+    QCOMPARE(editor.document().lastBlock().charFormat().fontPointSize(), 22);
+
+    QImage device(1, 1, QImage::Format_ARGB32);
+    device.setDotsPerMeterX(3780);
+    device.setDotsPerMeterY(3780);
+    DocumentLayout layout(editor.document(), device);
+    layout.setSections(file.sections());
+    const auto first = layout.linesForParagraph(0);
+    const auto next = layout.linesForParagraph(editor.document().lastBlock().position());
+    QCOMPARE(first.size(), 1);
+    QCOMPARE(next.size(), 1);
+    const auto advance = (next.first().baseline - first.first().baseline) * 72 / 96;
+    QVERIFY2(qAbs(advance - 42.6) < 0.35, qPrintable(QString::number(advance)));
+}
+
 void WordRegressionTests::inputAndSave()
 {
     QTemporaryDir directory;
@@ -5272,6 +5431,13 @@ void WordRegressionTests::inputAndSave()
 
     QString error;
     QVERIFY2(file.save(path, editor.document(), error), qPrintable(error));
+    QFile package(path);
+    QVERIFY(package.open(QIODevice::ReadOnly));
+    // The ZIP writer emits an uncommented 22-byte end-of-central-directory record.
+    QVERIFY(package.size() >= 22);
+    QVERIFY(package.seek(package.size() - 22));
+    QCOMPARE(package.read(4), QByteArray::fromHex("504b0506"));
+    package.close();
     DocxFile reopened;
     QVERIFY2(reopened.open(path, error), qPrintable(error));
     editor.load(reopened);

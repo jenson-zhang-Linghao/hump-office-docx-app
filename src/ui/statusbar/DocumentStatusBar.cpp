@@ -4,6 +4,7 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLocale>
+#include <QMouseEvent>
 #include <QSignalBlocker>
 #include <QSlider>
 #include <QToolButton>
@@ -16,6 +17,8 @@ using namespace Qt::StringLiterals;
 namespace {
 
 constexpr std::array ZoomLevels{PagedEditor::MinZoom, 50, 75, 100, 125, 150, PagedEditor::MaxZoom};
+constexpr int EasterEggClicks = 5;
+constexpr int EasterEggClickTimeoutMs = 1000;
 
 QToolButton *zoomButton(QWidget *parent, const QString &name, const QString &text, const QString &label)
 {
@@ -45,6 +48,7 @@ DocumentStatusBar::DocumentStatusBar(PagedEditor &editor, QWidget *parent)
     detailsLayout->setSpacing(16);
     m_page = new QLabel(details);
     m_page->setObjectName(u"statusPage"_s);
+    m_page->installEventFilter(this);
     auto *separator = new QWidget(details);
     separator->setObjectName(u"statusSeparator"_s);
     separator->setFixedSize(1, 16);
@@ -131,6 +135,25 @@ DocumentStatusBar::DocumentStatusBar(PagedEditor &editor, QWidget *parent)
     connect(&m_editor, &PagedEditor::documentLoaded, this, &DocumentStatusBar::syncCount);
     syncView(m_editor.viewportPage(), m_editor.pageCount(), m_editor.zoom());
     syncCount();
+}
+
+bool DocumentStatusBar::eventFilter(QObject *watched, QEvent *event)
+{
+    // 张劲涛（zhangjintao）的致谢彩蛋藏在页码上。
+    if (watched == m_page && event->type() == QEvent::MouseButtonRelease) {
+        const auto *mouse = static_cast<QMouseEvent *>(event);
+        if (mouse->button() == Qt::LeftButton && m_page->rect().contains(mouse->position().toPoint())) {
+            if (!m_pageClickTime.isValid() || m_pageClickTime.elapsed() > EasterEggClickTimeoutMs)
+                m_pageClickCount = 0;
+            m_pageClickTime.start();
+            if (++m_pageClickCount == EasterEggClicks) {
+                m_pageClickCount = 0;
+                emit easterEggRequested();
+                return true;
+            }
+        }
+    }
+    return QStatusBar::eventFilter(watched, event);
 }
 
 void DocumentStatusBar::setNotice(const QString &text)

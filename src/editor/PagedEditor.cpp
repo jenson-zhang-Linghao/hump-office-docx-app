@@ -654,7 +654,10 @@ void PagedEditor::formatText(const QTextCharFormat &format)
     if (!hasSelection()) {
         if (!ensureEditable(m_cursor))
             return;
-        m_cursor.mergeCharFormat(format);
+        if (format.hasProperty(QTextFormat::FontPointSize))
+            mergeTextFormat(m_cursor, format);
+        else
+            m_cursor.mergeCharFormat(format);
     } else {
         auto ranges = m_selection.textRanges();
         if (ranges.isEmpty()) {

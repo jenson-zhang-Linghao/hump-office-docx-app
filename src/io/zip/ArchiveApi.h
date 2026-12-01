@@ -23,6 +23,7 @@ int archive_read_free(archive *);
 
 archive *archive_write_new();
 int archive_write_set_format_zip(archive *);
+int archive_write_set_bytes_in_last_block(archive *, int);
 int archive_write_open(archive *, void *, int (*)(archive *, void *),
                        ArchiveWriteCallback *, int (*)(archive *, void *));
 int archive_write_header(archive *, archive_entry *);

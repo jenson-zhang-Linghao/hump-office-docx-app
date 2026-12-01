@@ -118,6 +118,11 @@ add_library(humpk_word_widgets STATIC
 target_link_libraries(humpk_word_widgets PUBLIC humpk_word_core Qt6::Widgets PRIVATE Qt6::Concurrent Qt6::PrintSupport)
 
 qt_add_executable(HumpWord WIN32 MACOSX_BUNDLE src/main.cpp)
+qt_add_resources(HumpWord app_brand
+    PREFIX "/app"
+    BASE "${CMAKE_CURRENT_SOURCE_DIR}/resources/app"
+    FILES resources/app/HumpWord.png
+)
 file(GLOB ribbon_icons CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/resources/ribbon/*.png")
 qt_add_resources(HumpWord ribbon_icons
     PREFIX "/ribbon"
@@ -132,9 +137,19 @@ set_target_properties(HumpWord PROPERTIES
     MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
 )
 if(APPLE)
+    set_source_files_properties(resources/app/HumpWord.icns PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
+    target_sources(HumpWord PRIVATE resources/app/HumpWord.icns)
     set_target_properties(HumpWord PROPERTIES
         MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/resources/macos/Info.plist.in"
+        MACOSX_BUNDLE_ICON_FILE "HumpWord.icns"
     )
+elseif(WIN32)
+    enable_language(RC)
+    configure_file(resources/app/HumpWord.rc.in HumpWord.rc @ONLY)
+    set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/HumpWord.rc" PROPERTIES
+        OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/resources/app/HumpWord.ico"
+    )
+    target_sources(HumpWord PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/HumpWord.rc")
 endif()
 
 if(LibArchive_FOUND)

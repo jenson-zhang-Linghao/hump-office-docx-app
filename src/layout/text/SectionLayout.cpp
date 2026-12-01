@@ -241,11 +241,17 @@ std::optional<DocumentLayout::ProjectionUpdate> DocumentLayout::updateProjectedP
     const auto oldBounds = canReusePages ? layout->blockBoundingRect(target) : QRectF();
     const auto oldFollowing = canReusePages && following.isValid() ? layout->blockBoundingRect(following) : QRectF();
     const auto format = displayBlockFormat(source);
+    const auto lineFormat = m_geometry.paragraph(format);
     next.insertions.clear();
     next.hasFloatingPictures = false;
     edit.beginEditBlock();
     edit.setPosition(target.position() + oldLength - 1, QTextCursor::KeepAnchor);
     edit.removeSelectedText();
+    auto targetFormat = target.blockFormat();
+    if (lineFormat.lineHeightType() != targetFormat.lineHeightType() || lineFormat.lineHeight() != targetFormat.lineHeight()) {
+        targetFormat.setLineHeight(lineFormat.lineHeight(), lineFormat.lineHeightType());
+        edit.setBlockFormat(targetFormat);
+    }
     appendProjectedText(edit, source, format, next, group.availableSize, next.cellWidth);
     if (needsCellHeight)
         updateProjectedCellHeight(source, edit);

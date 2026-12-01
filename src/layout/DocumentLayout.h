@@ -334,7 +334,11 @@ private:
     void shiftListLabelBlockNumbers(int lastUnchangedBlock, int shift) const;
     bool updateListLabelsAfterBreak(int firstBlock, bool split, bool renumber) const;
     QTextCharFormat listLabelFormat(const QTextBlock &block) const;
-    static bool needsSectionProjection(const QTextBlock &block);
+    bool needsSectionProjection(const QTextBlock &block) const;
+    qreal defaultWordLineHeight(const QTextBlock &block) const;
+    bool usesEastAsianLineHeight(const QTextBlock &block) const;
+    bool isEastAsianFont(const QString &family) const;
+    mutable QHash<QString, bool> m_eastAsianFonts;
     void appendProjectedText(QTextCursor &cursor, const QTextBlock &block, const QTextBlockFormat &blockFormat,
                              PositionMapping &mapping, QSizeF bodySize, qreal cellWidth) const;
     PositionMapping appendProjectedParagraph(QTextCursor &cursor, const QTextBlock &block,

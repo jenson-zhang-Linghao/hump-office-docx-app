@@ -159,6 +159,11 @@ bool DocumentLayout::updatePageParagraph(qsizetype index) const
         || block.textDirection() != edit->source.textDirection() || !supportsIndependentLayout(block)
         || isInRepeatingHeader(block))
         return false;
+    const auto format = displayBlockFormat(edit->source);
+    const auto projectedFormat = m_geometry.paragraph(format);
+    if (projectedFormat.lineHeightType() != block.blockFormat().lineHeightType()
+        || projectedFormat.lineHeight() != block.blockFormat().lineHeight())
+        return false;
     const QPointF origin = document.documentLayout()->blockBoundingRect(block).topLeft();
     const auto *previous = block.layout();
     if (previous->lineCount() == 0)
@@ -176,7 +181,7 @@ bool DocumentLayout::updatePageParagraph(qsizetype index) const
     paragraph.setUndoRedoEnabled(false);
     QTextCursor cursor(&paragraph);
     cursor.setBlockCharFormat(block.charFormat());
-    appendProjectedText(cursor, edit->source, displayBlockFormat(edit->source), mapping, group.availableSize, mapping.cellWidth);
+    appendProjectedText(cursor, edit->source, format, mapping, group.availableSize, mapping.cellWidth);
     const auto text = paragraph.begin().text();
     const auto font = text.isEmpty() ? block.charFormat().font().resolve(document.defaultFont()) : document.defaultFont();
     auto layout = std::make_unique<QTextLayout>(text, font, &m_device);

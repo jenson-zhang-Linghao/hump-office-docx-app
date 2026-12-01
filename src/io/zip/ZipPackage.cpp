@@ -230,7 +230,9 @@ bool writeZip(const QString &path, const DocxPackage &parts, QString &error)
         error = QStringLiteral("无法初始化 ZIP 写入器。");
         return false;
     }
+    // Callback output otherwise pads the final block past the ZIP end record.
     if (archive_write_set_format_zip(writer.get()) != ARCHIVE_OK
+        || archive_write_set_bytes_in_last_block(writer.get(), 1) != ARCHIVE_OK
         || archive_write_open(writer.get(), &file, nullptr, writeToDevice, nullptr) != ARCHIVE_OK) {
         error = archiveError(writer.get(), QStringLiteral("无法创建 DOCX 压缩包。"));
         return false;

@@ -437,10 +437,6 @@ Ribbon::Ribbon(const Actions &actions, QComboBox *fonts, QComboBox *size, QWidge
     bar->setFixedHeight(28);
     auto *title = horizontal(bar);
     title->setContentsMargins(12, 0, 12, 0);
-    auto *brand = new QLabel(u"HumpWord"_s);
-    brand->setObjectName(u"ribbonBrand"_s);
-    title->addWidget(brand);
-    title->addSpacing(14);
     auto *tabs = m_tabs = new QTabBar;
     tabs->setObjectName(u"ribbonTabs"_s);
     tabs->setAccessibleName(u"文档工具"_s);
@@ -543,7 +539,6 @@ Ribbon::Ribbon(const Actions &actions, QComboBox *fonts, QComboBox *size, QWidge
     setStyleSheet(uR"(
         #ribbon { background: #f3f3f3; font-size: 12px; }
         #ribbonTitleBar { background: #2b579a; }
-        #ribbonBrand { color: white; font-size: 13px; font-weight: 600; }
         #ribbonCaption { color: #e9eff9; font-size: 11px; }
         #ribbonDivider { background: rgba(255, 255, 255, 90); }
         #ribbonTabs::tab { height: 24px; padding: 0 12px; border: none; color: #d6e3f5; background: transparent; }

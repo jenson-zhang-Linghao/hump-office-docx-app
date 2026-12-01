@@ -1175,7 +1175,8 @@ static qsizetype smartTagEnd(const QDomElement &tag, const QList<Run> &runs, qsi
 }
 
 QDomElement writeParagraph(QDomDocument &xml, const Paragraph &paragraph, const BlockSource *source,
-                           bool keepAttributes, const QList<RunSource> &runs, PictureWriter &pictures)
+                           bool keepAttributes, const QList<RunSource> &runs, PictureWriter &pictures,
+                           const QTextBlockFormat &paragraphDefaults)
 {
     auto result = source && keepAttributes ? xml.importNode(source->element, false).toElement() : createWord(xml, u"p");
     auto properties = source ? xml.importNode(child(source->element, u"pPr"), true).toElement() : QDomElement();
@@ -1238,8 +1239,9 @@ QDomElement writeParagraph(QDomDocument &xml, const Paragraph &paragraph, const 
         if (format.hasProperty(key) && format.property(key) != original.property(key))
             setProperty(xml, properties, name, format.boolProperty(key) ? u"1"_s : u"0"_s, ParagraphOrder);
     }
-    for (const auto &[before, margin, oldMargin] : {std::tuple{true, format.topMargin(), original.topMargin()},
-                                                   {false, format.bottomMargin(), original.bottomMargin()}}) {
+    const auto &originalSpacing = source ? original : paragraphDefaults;
+    for (const auto &[before, margin, oldMargin] : {std::tuple{true, format.topMargin(), originalSpacing.topMargin()},
+                                                   {false, format.bottomMargin(), originalSpacing.bottomMargin()}}) {
         if (margin == oldMargin)
             continue;
         auto spacing = ensureProperty(xml, properties, u"spacing", ParagraphOrder);
@@ -1247,7 +1249,7 @@ QDomElement writeParagraph(QDomDocument &xml, const Paragraph &paragraph, const 
         clearAttribute(spacing, before ? u"beforeLines" : u"afterLines");
         setAttr(spacing, before ? u"beforeAutospacing" : u"afterAutospacing", u"0"_s);
     }
-    if (format.lineHeight() != original.lineHeight() || format.lineHeightType() != original.lineHeightType()) {
+    if (format.lineHeight() != originalSpacing.lineHeight() || format.lineHeightType() != originalSpacing.lineHeightType()) {
         auto spacing = ensureProperty(xml, properties, u"spacing", ParagraphOrder);
         const int type = format.lineHeightType();
         const bool explicitHeight = type == QTextBlockFormat::FixedHeight || type == QTextBlockFormat::MinimumHeight;
@@ -1296,6 +1298,20 @@ QDomElement writeParagraph(QDomDocument &xml, const Paragraph &paragraph, const 
                     setAttr(tab, u"leader", u"dot"_s);
                 tabs.appendChild(tab);
             }
+        }
+    }
+    // An empty paragraph gets its line height from the paragraph mark.
+    const auto markSize = paragraph.textFormat.fontPointSize();
+    const auto originalMarkSize = source ? source->snapshot.textFormat.fontPointSize() : 0;
+    if (paragraph.runs.isEmpty() && markSize != originalMarkSize) {
+        if (markSize > 0) {
+            auto markProperties = ensureProperty(xml, properties, u"rPr", ParagraphOrder);
+            const auto halfPoints = QString::number(qRound(markSize * 2));
+            setProperty(xml, markProperties, u"sz", halfPoints, RunOrder);
+            setProperty(xml, markProperties, u"szCs", halfPoints, RunOrder);
+        } else if (auto markProperties = child(properties, u"rPr"); !markProperties.isNull()) {
+            markProperties.removeChild(child(markProperties, u"sz"));
+            markProperties.removeChild(child(markProperties, u"szCs"));
         }
     }
     if (properties.hasAttributes() || properties.hasChildNodes())

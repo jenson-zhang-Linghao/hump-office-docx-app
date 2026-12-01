@@ -8,6 +8,7 @@
 #include <QtMath>
 #include <algorithm>
 #include <iterator>
+#include <limits>
 
 qsizetype DocumentLayout::LayoutGroup::paragraphAt(int position) const
 {
@@ -304,9 +305,35 @@ int DocumentLayout::verticalPosition(int position, int direction, qreal column, 
             index += direction;
         if (index < 0 || index >= m_pages.size())
             return position;
-        const auto &body = m_pages.at(index).body;
+        const auto &targetPage = m_pages.at(index);
+        const auto &body = targetPage.body;
         const auto y = qBound(body.top(), body.top() + caret.rect.center().y() - page.body.top(), body.bottom());
-        return positionAt(index, QPointF(body.left() + column, y), position);
+        const qreal x = body.left() + column;
+        const int target = positionAt(index, QPointF(x, y), position);
+        const auto destination = locateCursor(target);
+        if (destination.page == index) {
+            if (!destination.rect.isEmpty() && (y < destination.rect.top() || y > destination.rect.bottom()))
+                return positionAt(index, QPointF(x, destination.rect.center().y()), target);
+            return target;
+        }
+
+        // A paragraph gap at a page break can make a fuzzy hit land on
+        // the previous page. Retry within the nearest line on this page.
+        const auto &group = m_groups.at(targetPage.group);
+        if (!group.layout)
+            return target;
+        const auto &lines = linesOnPage(targetPage, group);
+        qreal nearest = std::numeric_limits<qreal>::max();
+        qreal lineY = y;
+        for (const auto &entry : lines) {
+            const auto line = entry.paragraph->projectedBlock.layout()->lineAt(entry.lineInParagraph);
+            const qreal center = entry.origin.y() + line.rect().center().y() - targetPage.localPage * targetPage.paper.height();
+            if (qAbs(center - y) < nearest) {
+                nearest = qAbs(center - y);
+                lineY = center;
+            }
+        }
+        return positionAt(index, QPointF(x, lineY), position);
     }
 
     const auto &group = groupAtPosition(position);
