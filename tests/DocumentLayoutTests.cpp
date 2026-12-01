@@ -23,12 +23,18 @@ private slots:
     void repeatsTableHeadersOnLaterPages();
     void respectsTableRowHeight();
     void keepsTableRowOnNextPage();
+    void drawsTableBordersWithinBodyAtPageBreak_data();
     void drawsTableBordersWithinBodyAtPageBreak();
     void spacesMixedTextWithoutChangingCursorPositions();
     void respectsAdjacentParagraphSpacingAndCharacterIndent();
     void wrapsChinesePunctuationWithItsText();
     void exposesParagraphLinesAcrossPages();
     void incrementalProjectionMatchesFreshLayout();
+    void paragraphBreakUpdatesNumberingAndPictureFlow();
+    void remeasuresOnlyEditedFixedHeightCell();
+    void editsWithinAvailableTableRowHeight();
+    void editsVerticallyAlignedCellsInAutoHeightRows_data();
+    void editsVerticallyAlignedCellsInAutoHeightRows();
     void pageParagraphKeepsPaintingAndHitTestingInSync();
     void pagedLinesMatchProjectedText();
     void wordStreamLinksAcrossFormats();
@@ -131,6 +137,347 @@ void DocumentLayoutTests::incrementalProjectionMatchesFreshLayout()
     compare();
     cursor.insertBlock();
     compare(true);
+}
+
+void DocumentLayoutTests::paragraphBreakUpdatesNumberingAndPictureFlow()
+{
+    QImage device(1, 1, QImage::Format_ARGB32_Premultiplied);
+    device.setDotsPerMeterX(3780);
+    device.setDotsPerMeterY(3780);
+    QTextDocument body;
+    body.setDefaultFont(QFont(u"Arial"_s, 11));
+    body.documentLayout();
+    body.setLayoutEnabled(false);
+
+    QTextCursor cursor(&body);
+    cursor.insertText(u"正文开头 Paragraph"_s);
+    QTextBlockFormat list;
+    list.setProperty(DocumentBlock::NumberingId, 1);
+    cursor.insertBlock(list);
+    cursor.insertText(u"第一项 Numbered paragraph"_s);
+    QTextBlockFormat plain;
+    cursor.insertBlock(plain);
+    auto imageParagraph = cursor.block();
+    QImage image(72, 60, QImage::Format_RGB32);
+    image.fill(Qt::darkBlue);
+    PictureAnchor anchor;
+    anchor.wrap = PictureWrap::Square;
+    anchor.simplePosition = QPointF(38, 48);
+    PictureObject::insert(cursor, std::make_shared<Picture>(Picture{image, QSizeF(image.size()), {}, {}, anchor}), {});
+    cursor.insertText(u"图片环绕 Paragraph mixed text。"_s.repeated(7));
+    cursor.insertBlock(list);
+    cursor.insertText(u"第二项 Numbered after the picture"_s);
+    cursor.insertBlock(plain);
+    cursor.insertText(u"后续页正文 Remainder of the first section。"_s.repeated(24));
+    cursor.insertBlock(plain);
+    const auto textAfterPicture = cursor.block();
+    cursor.insertText(u"远离图片的短段落 Short text"_s);
+    QTextBlockFormat boundary;
+    boundary.setProperty(DocumentBlock::SectionEnd, true);
+    cursor.insertBlock(boundary);
+    cursor.insertBlock(list);
+    cursor.insertText(u"下一节仍使用同一个编号序列"_s);
+    cursor.insertBlock(plain);
+    cursor.insertText(u"下一节的正文及分页内容 Text to move。"_s.repeated(13));
+
+    Numbering numbering;
+    numbering.lists[1][0].start = 8;
+    numbering.lists[1][0].label = u"%1."_s;
+    PageSection first;
+    first.paper = QSizeF(390, 255);
+    first.margins = QMarginsF(32, 32, 28, 32);
+    auto second = first;
+    second.start = SectionStart::OddPage;
+    second.mirrorMargins = true;
+    const QList<PageSection> sections{first, second};
+    DocumentLayout cached(body, device);
+    cached.setSections(sections);
+    cached.setNumbering(numbering);
+
+    const auto compare = [&] {
+        DocumentLayout fresh(body, device);
+        fresh.setSections(sections);
+        fresh.setNumbering(numbering);
+        const auto &actual = cached.pages();
+        const auto &expected = fresh.pages();
+        QCOMPARE(actual.size(), expected.size());
+        for (int page = 0; page < actual.size(); ++page) {
+            QCOMPARE(actual.at(page).number, expected.at(page).number);
+            QCOMPARE(actual.at(page).pictures.size(), expected.at(page).pictures.size());
+            for (int picture = 0; picture < actual.at(page).pictures.size(); ++picture) {
+                QCOMPARE(actual.at(page).pictures.at(picture).rect, expected.at(page).pictures.at(picture).rect);
+                QCOMPARE(actual.at(page).pictures.at(picture).position, expected.at(page).pictures.at(picture).position);
+            }
+            QCOMPARE(drawPage(cached, page), drawPage(fresh, page));
+        }
+        for (auto block = body.begin(); block.isValid(); block = block.next()) {
+            for (int offset : {0, block.length() / 2, block.length() - 1}) {
+                const auto actualCaret = cached.locateCursor(block.position() + offset);
+                const auto expectedCaret = fresh.locateCursor(block.position() + offset);
+                QCOMPARE(actualCaret.page, expectedCaret.page);
+                QCOMPARE(actualCaret.rect, expectedCaret.rect);
+            }
+        }
+    };
+    compare();
+    cursor.setPosition(5);
+    cursor.insertBlock();
+    compare();
+    cursor.deletePreviousChar();
+    compare();
+
+    cursor.setPosition(body.firstBlock().next().position() + 5);
+    cursor.insertBlock(list);
+    compare();
+    cursor.deletePreviousChar();
+    compare();
+
+    cursor.setPosition(imageParagraph.position() + 13);
+    cursor.insertBlock();
+    compare();
+    cursor.deletePreviousChar();
+    compare();
+    cursor.insertText(u"编辑环绕图片所在段落"_s.repeated(5));
+    compare();
+
+    cursor.setPosition(textAfterPicture.position() + 4);
+    const int page = cached.locateCursor(cursor.position()).page;
+    QVERIFY(page > 0);
+    cursor.insertText(u"新"_s);
+    QCOMPARE(cached.pageForEditedParagraph(cursor.position()), page);
+    compare();
+}
+
+void DocumentLayoutTests::remeasuresOnlyEditedFixedHeightCell()
+{
+    QImage device(1, 1, QImage::Format_ARGB32_Premultiplied);
+    device.setDotsPerMeterX(3780);
+    device.setDotsPerMeterY(3780);
+    QTextDocument body;
+    body.setDefaultFont(QFont(u"Arial"_s, 11));
+    body.documentLayout();
+    body.setLayoutEnabled(false);
+    QTextCursor cursor(&body);
+    QTextTableFormat tableFormat;
+    tableFormat.setBorderCollapse(true);
+    tableFormat.setHeaderRowCount(1);
+    auto *table = cursor.insertTable(22, 2, tableFormat);
+    for (int row = 0; row < table->rows(); ++row) {
+        auto cell = table->cellAt(row, 0);
+        auto format = cell.format().toTableCellFormat();
+        format.setProperty(TableCellMinimumHeight, 62.0);
+        format.setTopPadding(4);
+        format.setBottomPadding(6);
+        format.setVerticalAlignment(QTextCharFormat::AlignMiddle);
+        cell.setFormat(format);
+        cell.firstCursorPosition().insertText(u"中英文 text"_s);
+        table->cellAt(row, 1).firstCursorPosition().insertText(u"同行"_s);
+    }
+    PageSection section;
+    section.paper = QSizeF(360, 240);
+    section.margins = QMarginsF(24, 24, 30, 24);
+    DocumentLayout cached(body, device);
+    cached.setSections({section});
+    QVERIFY(cached.pages().size() > 4);
+
+    cursor = table->cellAt(18, 0).firstCursorPosition();
+    auto indent = cursor.blockFormat();
+    indent.setLeftMargin(18);
+    indent.setTextIndent(25);
+    cursor.setBlockFormat(indent);
+    cached.pages();
+    cursor.movePosition(QTextCursor::NextCharacter, QTextCursor::MoveAnchor, 3);
+    const auto compare = [&] {
+        DocumentLayout fresh(body, device);
+        fresh.setSections({section});
+        QCOMPARE(cached.pages().size(), fresh.pages().size());
+        const auto expected = fresh.locateCursor(cursor.position());
+        const auto actual = cached.locateCursor(cursor.position());
+        QCOMPARE(actual.page, expected.page);
+        QCOMPARE(actual.rect, expected.rect);
+        for (int page = 0; page < cached.pages().size(); ++page)
+            QCOMPARE(drawPage(cached, page), drawPage(fresh, page));
+    };
+
+    cursor.insertText(u"长度变化会超过单元格的原行高"_s.repeated(8));
+    compare();
+    cursor.insertBlock(indent);
+    compare();
+    cursor.deletePreviousChar();
+    compare();
+    body.undo();
+    compare();
+}
+
+void DocumentLayoutTests::editsWithinAvailableTableRowHeight()
+{
+    QImage device(1, 1, QImage::Format_ARGB32_Premultiplied);
+    device.setDotsPerMeterX(3780);
+    device.setDotsPerMeterY(3780);
+    QTextDocument body;
+    body.setDefaultFont(QFont(u"Arial"_s, 11));
+    body.documentLayout();
+    body.setLayoutEnabled(false);
+    QTextCursor cursor(&body);
+    QTextTableFormat tableFormat;
+    tableFormat.setBorderCollapse(true);
+    tableFormat.setHeaderRowCount(1);
+    auto *table = cursor.insertTable(28, 2, tableFormat);
+    for (int row = 0; row < table->rows(); ++row) {
+        for (int column = 0; column < table->columns(); ++column) {
+            auto cell = table->cellAt(row, column);
+            auto format = cell.format();
+            format.setProperty(TableCellMinimumHeight, 116.0);
+            cell.setFormat(format);
+            cell.firstCursorPosition().insertText(u"一行正文 text"_s);
+        }
+    }
+
+    cursor.setPosition(table->lastPosition() + 1);
+    QTextBlockFormat numbered;
+    numbered.setProperty(DocumentBlock::NumberingId, 1);
+    cursor.insertBlock(numbered);
+    cursor.insertText(u"续表后的编号"_s);
+    Numbering numbering;
+    numbering.lists[1][0].label = u"%1."_s;
+
+    PageSection section;
+    section.paper = QSizeF(390, 510);
+    section.margins = QMarginsF(32, 32, 30, 36);
+    DocumentLayout cached(body, device);
+    cached.setSections({section});
+    cached.setNumbering(numbering);
+    const qsizetype originalPages = cached.pages().size();
+    cursor = table->cellAt(20, 1).firstCursorPosition();
+    const int originalPage = cached.locateCursor(cursor.position()).page;
+    QVERIFY(originalPage > 2);
+    cursor.movePosition(QTextCursor::NextCharacter, QTextCursor::MoveAnchor, 3);
+    const auto compare = [&] {
+        DocumentLayout fresh(body, device);
+        fresh.setSections({section});
+        fresh.setNumbering(numbering);
+        QCOMPARE(cached.pages().size(), fresh.pages().size());
+        const auto expected = fresh.locateCursor(cursor.position());
+        const auto actual = cached.locateCursor(cursor.position());
+        QCOMPARE(actual.page, expected.page);
+        QCOMPARE(actual.rect, expected.rect);
+        QCOMPARE(cached.positionAt(actual.page, actual.rect.center(), 0),
+                 fresh.positionAt(expected.page, expected.rect.center(), 0));
+        QCOMPARE(drawPage(cached, actual.page), drawPage(fresh, expected.page));
+        const auto last = int(fresh.pages().size() - 1);
+        QCOMPARE(drawPage(cached, last), drawPage(fresh, last));
+    };
+
+    cursor.insertText(u"甲"_s);
+    cached.pages();
+    cursor.insertBlock();
+    QCOMPARE(cached.pageForEditedParagraph(cursor.position()), originalPage);
+    compare();
+    cursor.insertText(u"第二行"_s);
+    QCOMPARE(cached.pageForEditedParagraph(cursor.position()), originalPage);
+    compare();
+    const auto beforePreedit = cached.locateCursor(cursor.position());
+    cached.setPreedit(DocumentLayout::Preedit{cursor.block(), cursor.positionInBlock(), u"中"_s, {}});
+    const auto composing = cached.locateCursor(cursor.position(), 1);
+    QCOMPARE(composing.page, beforePreedit.page);
+    QCOMPARE(composing.rect.top(), beforePreedit.rect.top());
+    QVERIFY(composing.rect.left() > beforePreedit.rect.left());
+    cached.setPreedit(std::nullopt);
+    cursor.insertBlock();
+    QCOMPARE(cached.pageForEditedParagraph(cursor.position()), originalPage);
+    compare();
+
+    body.undo();
+    cached.pages();
+    compare();
+    body.redo();
+    cached.pages();
+    compare();
+    QCOMPARE(cached.pages().size(), originalPages);
+    cached.pages(true);
+    compare();
+
+    cursor.insertBlock();
+    QCOMPARE(cached.pageForEditedParagraph(cursor.position()), originalPage);
+    compare();
+    cursor.insertText(u"单元格内容长到无法沿用之前的行高。"_s.repeated(37));
+    compare();
+    QVERIFY(cached.pages().size() > originalPages);
+}
+
+void DocumentLayoutTests::editsVerticallyAlignedCellsInAutoHeightRows_data()
+{
+    QTest::addColumn<int>("alignment");
+    QTest::newRow("top") << int(QTextCharFormat::AlignTop);
+    QTest::newRow("middle") << int(QTextCharFormat::AlignMiddle);
+    QTest::newRow("bottom") << int(QTextCharFormat::AlignBottom);
+}
+
+void DocumentLayoutTests::editsVerticallyAlignedCellsInAutoHeightRows()
+{
+    QFETCH(int, alignment);
+    QImage device(1, 1, QImage::Format_ARGB32_Premultiplied);
+    device.setDotsPerMeterX(3780);
+    device.setDotsPerMeterY(3780);
+    QTextDocument body;
+    body.setDefaultFont(QFont(u"Arial"_s, 11));
+    body.documentLayout();
+    body.setLayoutEnabled(false);
+    QTextCursor cursor(&body);
+    QTextTableFormat tableFormat;
+    tableFormat.setBorderCollapse(true);
+    tableFormat.setCellPadding(3);
+    auto *table = cursor.insertTable(8, 2, tableFormat);
+    auto cell = table->cellAt(4, 1);
+    auto format = cell.format().toTableCellFormat();
+    format.setVerticalAlignment(QTextCharFormat::VerticalAlignment(alignment));
+    cell.setFormat(format);
+    auto taller = table->cellAt(4, 0).firstCursorPosition();
+    taller.insertText(u"one"_s, {});
+    taller.insertBlock();
+    taller.insertText(u"two"_s, {});
+    taller.insertBlock();
+    taller.insertText(u"three"_s, {});
+    table->cellAt(5, 0).firstCursorPosition().insertText(u"following row"_s, {});
+
+    PageSection section;
+    section.paper = QSizeF(420, 450);
+    section.margins = QMarginsF(25, 25, 25, 25);
+    DocumentLayout cached(body, device);
+    cached.setSections({section});
+    cursor = cell.firstCursorPosition();
+    const auto initial = cached.locateCursor(cursor.position());
+    const auto following = [&] { return table->cellAt(5, 0).firstPosition(); };
+    const auto originalFollowing = cached.locateCursor(following());
+    const auto compare = [&] {
+        DocumentLayout fresh(body, device);
+        fresh.setSections({section});
+        QCOMPARE(cached.pages().size(), fresh.pages().size());
+        const auto expected = fresh.locateCursor(cursor.position());
+        const auto actual = cached.locateCursor(cursor.position());
+        QCOMPARE(actual.page, expected.page);
+        QCOMPARE(actual.rect, expected.rect);
+        QCOMPARE(cached.positionAt(actual.page, actual.rect.center(), 0),
+                 fresh.positionAt(expected.page, expected.rect.center(), 0));
+        QCOMPARE(cached.locateCursor(following()).rect, fresh.locateCursor(following()).rect);
+        QCOMPARE(drawPage(cached, actual.page), drawPage(fresh, expected.page));
+    };
+
+    cursor.insertText(u"中"_s, {});
+    QCOMPARE(cached.pageForEditedParagraph(cursor.position()), initial.page);
+    compare();
+    cursor.insertBlock();
+    QCOMPARE(cached.pageForEditedParagraph(cursor.position()), initial.page);
+    cursor.insertText(u"second"_s, {});
+    QCOMPARE(cached.pageForEditedParagraph(cursor.position()), initial.page);
+    QCOMPARE(cached.locateCursor(following()).rect, originalFollowing.rect);
+    compare();
+    cached.pages(true);
+    compare();
+    cursor.insertText(QString(2, QChar::LineSeparator) + u"fourth"_s, {});
+    QCOMPARE(cached.pageForEditedParagraph(cursor.position()), -1);
+    QVERIFY(cached.locateCursor(following()).rect.top() > originalFollowing.rect.top());
+    compare();
 }
 
 void DocumentLayoutTests::pageParagraphKeepsPaintingAndHitTestingInSync()
@@ -745,8 +1092,18 @@ void DocumentLayoutTests::keepsTableRowOnNextPage()
     QCOMPARE(coloredPixelsInColumn(next, 100, rowColor), coloredPixelsInColumn(next, 230, rowColor));
 }
 
+void DocumentLayoutTests::drawsTableBordersWithinBodyAtPageBreak_data()
+{
+    QTest::addColumn<int>("rows");
+    QTest::addColumn<int>("cutPage");
+    QTest::newRow("short table") << 15 << 0;
+    QTest::newRow("long table") << 300 << 20;
+}
+
 void DocumentLayoutTests::drawsTableBordersWithinBodyAtPageBreak()
 {
+    QFETCH(int, rows);
+    QFETCH(int, cutPage);
     QImage device(1, 1, QImage::Format_ARGB32_Premultiplied);
     device.setDotsPerMeterX(3780);
     device.setDotsPerMeterY(3780);
@@ -759,7 +1116,7 @@ void DocumentLayoutTests::drawsTableBordersWithinBodyAtPageBreak()
     format.setCellPadding(5);
     format.setColumnWidthConstraints({QTextLength(QTextLength::FixedLength, 110),
                                       QTextLength(QTextLength::FixedLength, 110)});
-    auto *table = cursor.insertTable(15, 2, format);
+    auto *table = cursor.insertTable(rows, 2, format);
     for (int row = 0; row < table->rows(); ++row) {
         for (int col = 0; col < table->columns(); ++col) {
             auto cell = table->cellAt(row, col);
@@ -779,9 +1136,9 @@ void DocumentLayoutTests::drawsTableBordersWithinBodyAtPageBreak()
     section.margins = QMarginsF(24, 24.4, 24, 24);
     DocumentLayout layout(body, device);
     layout.setSections({section});
-    QVERIFY(layout.pages().size() > 1);
-    const auto firstPage = drawPage(layout, 0);
-    const int bottom = qFloor(layout.pages().first().body.bottom());
+    QVERIFY(layout.pages().size() > cutPage + 1);
+    const auto firstPage = drawPage(layout, cutPage);
+    const int bottom = qFloor(layout.pages().at(cutPage).body.bottom());
     const auto hasRed = [](const QImage &page, int x, int y) {
         const auto pixel = page.pixelColor(x, y);
         return pixel.red() > 220 && pixel.green() < 120 && pixel.blue() < 120;
@@ -790,8 +1147,8 @@ void DocumentLayoutTests::drawsTableBordersWithinBodyAtPageBreak()
     QVERIFY(!hasRed(firstPage, 190, bottom - 1));
     QCOMPARE(firstPage.pixelColor(74, bottom), QColor(Qt::white));
 
-    const auto continuation = drawPage(layout, 1);
-    const int top = qCeil(layout.pages().at(1).body.top());
+    const auto continuation = drawPage(layout, cutPage + 1);
+    const int top = qCeil(layout.pages().at(cutPage + 1).body.top());
     for (int y = top - 4; y < top; ++y)
         QCOMPARE(continuation.pixelColor(74, y), QColor(Qt::white));
     QVERIFY(hasRed(continuation, 74, top));

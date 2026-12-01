@@ -52,3 +52,126 @@ void DocumentLayout::rebuildListLabels() const
             m_listLabels.insert(block.blockNumber(), label);
     }
 }
+
+QTextCharFormat DocumentLayout::listLabelFormat(const QTextBlock &block) const
+{
+    auto format = block.charFormat();
+    const auto paragraph = block.blockFormat();
+    if (const auto *level = m_numbering.level({paragraph.intProperty(DocumentBlock::NumberingId),
+                                              paragraph.intProperty(DocumentBlock::NumberingLevel)}))
+        format.merge(level->runFormat);
+    return format;
+}
+
+void DocumentLayout::shiftListLabelBlockNumbers(int lastUnchangedBlock, int shift) const
+{
+    if (!shift || m_listLabels.isEmpty())
+        return;
+    QHash<int, QString> shifted;
+    shifted.reserve(m_listLabels.size());
+    for (auto item = m_listLabels.cbegin(); item != m_listLabels.cend(); ++item)
+        shifted.insert(item.key() > lastUnchangedBlock ? item.key() + shift : item.key(), item.value());
+    m_listLabels = std::move(shifted);
+}
+
+bool DocumentLayout::updateListLabelsAfterBreak(int firstBlock, bool split, bool renumber) const
+{
+    if (m_listLabels.isEmpty() && !renumber)
+        return true;
+
+    const int oldLast = firstBlock + (split ? 0 : 1);
+    const int newLast = firstBlock + (split ? 1 : 0);
+    QHash<int, QString> previous;
+    previous.reserve(m_listLabels.size());
+    for (auto item = m_listLabels.cbegin(); item != m_listLabels.cend(); ++item) {
+        if (item.key() < firstBlock)
+            previous.insert(item.key(), item.value());
+        else if (item.key() > oldLast)
+            previous.insert(item.key() + newLast - oldLast, item.value());
+    }
+    if (!renumber) {
+        m_listLabels = std::move(previous);
+        return true;
+    }
+
+    // Numbering can continue across sections. Update the labels whose counters
+    // changed without remeasuring the text of their paragraphs.
+    rebuildListLabels();
+    QList<int> changed;
+    for (auto item = previous.cbegin(); item != previous.cend(); ++item) {
+        if (m_listLabels.value(item.key()) != item.value())
+            changed.append(item.key());
+    }
+    for (auto item = m_listLabels.cbegin(); item != m_listLabels.cend(); ++item) {
+        if ((item.key() < firstBlock || item.key() > newLast) && !previous.contains(item.key()))
+            changed.append(item.key());
+    }
+    std::ranges::sort(changed);
+
+    struct Label
+    {
+        LayoutGroup *group;
+        PositionMapping *paragraph;
+        QTextBlock source;
+    };
+    QList<Label> labels;
+    labels.reserve(changed.size());
+    for (const int number : changed) {
+        const auto block = m_body.findBlockByNumber(number);
+        if (!block.isValid())
+            return false;
+        auto &group = m_groups.at(&groupAtPosition(block.position()) - m_groups.data());
+        const auto index = group.paragraphAt(block.position());
+        if (index < 0 || !group.layout)
+            return false;
+        auto &mapping = *group.paragraphIndex.at(index);
+        if (mapping.source != block.position() || mapping.table || !mapping.projectedBlock.isValid())
+            return false;
+        group.restorePictureFlow();
+        const auto oldLabel = previous.value(number);
+        if (mapping.insertions.size() < oldLabel.size()
+            || !QStringView(mapping.projectedBlock.text()).sliced(mapping.projectedBlockOffset).startsWith(oldLabel))
+            return false;
+        labels.append({&group, &mapping, block});
+    }
+
+    QTextCursor transaction;
+    LayoutGroup *active = nullptr;
+    for (const auto &[group, mapping, block] : labels) {
+        if (group != active) {
+            if (active)
+                transaction.endEditBlock();
+            active = group;
+            transaction = QTextCursor(group->layout.get());
+            transaction.beginEditBlock();
+            group->linesByPage.clear();
+        }
+        const auto oldLength = previous.value(block.blockNumber()).size();
+        const auto label = m_listLabels.value(block.blockNumber());
+        const int shift = int(label.size() - oldLength);
+        const int start = mapping->projectedPosition();
+        QTextCursor cursor(mapping->projectedBlock);
+        cursor.setPosition(start);
+        cursor.setPosition(start + int(oldLength), QTextCursor::KeepAnchor);
+        if (label.isEmpty())
+            cursor.removeSelectedText();
+        else
+            cursor.insertText(label, listLabelFormat(block));
+        updateProjectedCellHeight(block, cursor);
+
+        QList<PositionMapping::InsertedCharacter> insertions;
+        insertions.reserve(mapping->insertions.size() + shift);
+        for (int i = 0; i < label.size(); ++i)
+            insertions.append({0, i});
+        for (auto insertion = mapping->insertions.cbegin() + oldLength; insertion != mapping->insertions.cend(); ++insertion)
+            insertions.append({insertion->source, insertion->projected + shift});
+        mapping->insertions = std::move(insertions);
+        if (!label.isEmpty()) {
+            mapping->canPaintLines = false;
+            group->canPaintLines = false;
+        }
+    }
+    if (active)
+        transaction.endEditBlock();
+    return true;
+}

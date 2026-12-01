@@ -111,6 +111,7 @@ void DocumentLayout::paintPage(QPainter &painter, int index, const QPalette &pal
         return;
     const auto &page = m_pages.at(index);
     const auto &group = m_groups.at(page.group);
+    const auto *cell = m_pageCell && m_pageCell->page == index ? &*m_pageCell : nullptr;
     auto &document = group.document(m_body);
     const QRectF slice(0, page.localPage * page.paper.height(), page.paper.width(), page.paper.height());
     const auto header = pageBand(page, true);
@@ -135,7 +136,8 @@ void DocumentLayout::paintPage(QPainter &painter, int index, const QPalette &pal
     painter.translate(page.horizontalShift, -slice.y());
     const QRectF bodySlice(-page.horizontalShift, slice.y() + page.body.top(),
                            slice.width(), page.body.height());
-    if (page.hasTableContinuation) {
+    const auto tableEdges = tablePageDecoration(page, group);
+    if (tableEdges.continuation) {
         const auto top = slice.y() + qCeil(page.body.top());
         painter.setClipRect(QRectF(bodySlice.left(), top, slice.width(), slice.bottom() - top), Qt::IntersectClip);
     }
@@ -143,6 +145,7 @@ void DocumentLayout::paintPage(QPainter &painter, int index, const QPalette &pal
     const auto *paragraph = m_pageParagraph && m_pageParagraph->page == index ? &*m_pageParagraph : nullptr;
     if (preedit && paragraph && preedit->oldProjectedStart == paragraph->oldProjectedStart)
         paragraph = nullptr;
+    const auto *cellPreedit = cell && preedit && pageCellAt(preedit->mapping.source) == cell ? preedit : nullptr;
     const std::initializer_list<const PageParagraph *> overlays{paragraph, preedit};
     if (group.canPaintLines && selections.isEmpty()) {
         painter.setPen(palette.color(QPalette::Text));
@@ -157,15 +160,21 @@ void DocumentLayout::paintPage(QPainter &painter, int index, const QPalette &pal
         QAbstractTextDocumentLayout::PaintContext context;
         context.palette = palette;
         context.clip = slice;
-        for (const auto *overlay : overlays) {
-            if (!overlay || overlay->oldProjectedLength <= 0)
-                continue;
+        const auto hideText = [&](int first, int last) {
+            if (last <= first)
+                return;
             QAbstractTextDocumentLayout::Selection original;
             original.cursor = QTextCursor(&document);
-            original.cursor.setPosition(overlay->oldProjectedStart);
-            original.cursor.setPosition(overlay->oldProjectedStart + overlay->oldProjectedLength, QTextCursor::KeepAnchor);
+            original.cursor.setPosition(first);
+            original.cursor.setPosition(last, QTextCursor::KeepAnchor);
             original.format.setForeground(Qt::transparent);
             context.selections.append(original);
+        };
+        if (cell)
+            hideText(cell->projected.firstPosition(), cell->projected.lastPosition());
+        for (const auto *overlay : overlays) {
+            if (overlay && overlay != cellPreedit)
+                hideText(overlay->oldProjectedStart, overlay->oldProjectedStart + overlay->oldProjectedLength);
         }
         for (const auto &selection : selections) {
             if (selection.document() != &m_body || !selection.hasSelection())
@@ -198,17 +207,37 @@ void DocumentLayout::paintPage(QPainter &painter, int index, const QPalette &pal
         }
         painter.restore();
     }
-    if (!page.tablePageBorders.isEmpty()) {
+    if (!tableEdges.borders.isEmpty()) {
         painter.save();
         painter.setClipRect(bodySlice, Qt::IntersectClip);
         painter.setRenderHint(QPainter::Antialiasing);
-        for (const auto &border : page.tablePageBorders) {
+        for (const auto &border : tableEdges.borders) {
             painter.setPen(border.pen);
             painter.drawLine(border.line);
         }
         painter.restore();
     }
     painter.restore();
+    if (cell) {
+        painter.save();
+        const auto format = cell->projected.format().toTableCellFormat();
+        const qreal left = m_geometry.documentLength(format.leftPadding());
+        const qreal right = m_geometry.documentLength(format.rightPadding());
+        painter.setClipRect(cell->bounds.adjusted(-left, 0, right, 0), Qt::IntersectClip);
+        painter.translate(cell->bounds.topLeft());
+        QAbstractTextDocumentLayout::PaintContext context;
+        context.palette = palette;
+        if (cellPreedit) {
+            QAbstractTextDocumentLayout::Selection original;
+            original.cursor = QTextCursor(cell->content.layout.get());
+            original.cursor.setPosition(cellPreedit->oldProjectedStart);
+            original.cursor.setPosition(cellPreedit->oldProjectedStart + cellPreedit->oldProjectedLength, QTextCursor::KeepAnchor);
+            original.format.setForeground(Qt::transparent);
+            context.selections.append(original);
+        }
+        cell->content.layout->documentLayout()->draw(&painter, context);
+        painter.restore();
+    }
     for (const auto *overlay : overlays) {
         if (overlay) {
             painter.save();

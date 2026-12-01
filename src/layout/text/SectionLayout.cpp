@@ -1,6 +1,5 @@
 #include "layout/DocumentLayout.h"
 #include "editor/qt/DocumentBlock.h"
-#include "editor/qt/PictureObject.h"
 #include "layout/table/TableLayout.h"
 #include "model/table/CellBorders.h"
 
@@ -10,6 +9,30 @@
 #include <QTextLayout>
 #include <QtMath>
 #include <utility>
+
+namespace {
+
+struct CellParagraph
+{
+    QTextBlockFormat format;
+    qreal width;
+};
+
+CellParagraph fitCellParagraph(QTextBlockFormat format, qreal textWidth, qreal em)
+{
+    const qreal indent = qMax(0.0, format.leftMargin()) + qMax(0.0, format.rightMargin())
+        + qAbs(format.textIndent());
+    const qreal availableIndent = qMax(0.0, textWidth - em);
+    if (indent > availableIndent) {
+        const qreal ratio = availableIndent / indent;
+        format.setLeftMargin(format.leftMargin() * ratio);
+        format.setRightMargin(format.rightMargin() * ratio);
+        format.setTextIndent(format.textIndent() * ratio);
+    }
+    return {format, textWidth - qMin(indent, availableIndent)};
+}
+
+}
 
 void DocumentLayout::createSectionLayout(const PageSection &section, LayoutGroup &group) const
 {
@@ -54,8 +77,10 @@ void DocumentLayout::createSectionLayout(const PageSection &section, LayoutGroup
     };
     const auto appendTable = [&](const auto &appendTable, QTextCursor &cursor, const QTextTable &source, qreal width) -> void {
         QList<QTextTableCell> diagonalCells;
+        bool hasVerticalMerge = false;
         auto *projected = tableLayout.appendEditable(cursor, source, width, em,
                 [&](QTextCursor &text, const QTextTableCell &from, const QTextTableCell &to, qreal textWidth) {
+                    hasVerticalMerge |= from.rowSpan() > 1;
                     const auto cellFormat = from.format().toTableCellFormat();
                     if (CellBorders::pen(cellFormat, 4).style() != Qt::NoPen || CellBorders::pen(cellFormat, 5).style() != Qt::NoPen)
                         diagonalCells.append(to);
@@ -69,16 +94,7 @@ void DocumentLayout::createSectionLayout(const PageSection &section, LayoutGroup
                         const auto cellBlock = it.currentBlock();
                         if (!cellBlock.isValid())
                             continue;
-                        auto format = displayBlockFormat(cellBlock);
-                        const qreal indent = qMax(0.0, format.leftMargin()) + qMax(0.0, format.rightMargin())
-                            + qAbs(format.textIndent());
-                        const qreal availableIndent = qMax(0.0, textWidth - em);
-                        if (indent > availableIndent) {
-                            const qreal ratio = availableIndent / indent;
-                            format.setLeftMargin(format.leftMargin() * ratio);
-                            format.setRightMargin(format.rightMargin() * ratio);
-                            format.setTextIndent(format.textIndent() * ratio);
-                        }
+                        const auto [format, cellWidth] = fitCellParagraph(displayBlockFormat(cellBlock), textWidth, em);
                         if (reuseBlock) {
                             text.setBlockFormat(m_geometry.paragraph(format));
                             text.setCharFormat(cellBlock.charFormat());
@@ -86,10 +102,10 @@ void DocumentLayout::createSectionLayout(const PageSection &section, LayoutGroup
                             text.insertBlock(m_geometry.paragraph(format), cellBlock.charFormat());
                         }
                         reuseBlock = false;
-                        appendText(text, cellBlock, format, textWidth - qMin(indent, availableIndent));
+                        appendText(text, cellBlock, format, cellWidth);
                     }
                 });
-        group.editableTables.append({source.firstPosition(), projected, width});
+        group.editableTables.append({source.firstPosition(), projected, width, hasVerticalMerge});
         for (const auto &cell : diagonalCells)
             group.diagonalCells.append({projected, cell});
     };
@@ -159,10 +175,49 @@ std::optional<DocumentLayout::ParagraphEdit> DocumentLayout::paragraphEdit(const
     return ParagraphEdit{previous, source, sourceShift};
 }
 
+DocumentLayout::LayoutGroup DocumentLayout::layoutPageCell(const QTextTableCell &source,
+    const QTextDocument &parent, QSizeF availableSize, qreal width) const
+{
+    LayoutGroup cell;
+    cell.start = source.firstPosition();
+    cell.end = source.lastPosition() + 1;
+    cell.layout = TableLayout::createCellDocument(parent, width);
+    QTextCursor cursor(cell.layout.get());
+    const qreal em = QFontMetricsF(m_body.defaultFont(), &m_device).height();
+    for (auto block = m_body.findBlock(cell.start); block.isValid() && block.position() < cell.end; block = block.next()) {
+        const auto [format, usable] = fitCellParagraph(displayBlockFormat(block), width, em);
+        if (block.position() == cell.start) {
+            cursor.setBlockFormat(m_geometry.paragraph(format));
+            cursor.setBlockCharFormat(block.charFormat());
+        } else {
+            cursor.insertBlock(m_geometry.paragraph(format), block.charFormat());
+        }
+        cell.appendParagraph(appendProjectedParagraph(cursor, block, format, availableSize, usable));
+    }
+    cell.layout->setLayoutEnabled(true);
+    return cell;
+}
+
+void DocumentLayout::updateProjectedCellHeight(const QTextBlock &source, const QTextCursor &projected) const
+{
+    const auto *table = projected.currentTable();
+    if (!table)
+        return;
+    const auto cell = table->cellAt(projected);
+    if (cell.format().doubleProperty(TableCellMinimumHeight) <= 0)
+        return;
+
+    const auto *sourceTable = QTextCursor(source).currentTable();
+    if (!sourceTable)
+        return;
+    const auto original = sourceTable->cellAt(source.position());
+    TableLayout tableLayout(m_geometry);
+    const qreal textWidth = qMax(1.0, tableLayout.cellContentWidth(*table, cell));
+    tableLayout.updateEditableCellHeight(cell, original, textWidth, sourceTable->format().cellPadding());
+}
+
 std::optional<DocumentLayout::ProjectionUpdate> DocumentLayout::updateProjectedParagraph(LayoutGroup &group) const
 {
-    if (group.hasWrappingPictures)
-        return {};
     const auto input = paragraphEdit(group);
     if (!input)
         return {};
@@ -173,35 +228,34 @@ std::optional<DocumentLayout::ProjectionUpdate> DocumentLayout::updateProjectedP
     const auto target = next.projectedBlock;
     if (!target.isValid() || next.projectedBlockOffset)
         return {};
-    // A floating object can change the available width in other paragraphs.
-    for (auto item = source.begin(); !item.atEnd(); ++item) {
-        const auto drawing = PictureObject::fromFormat(item.fragment().charFormat());
-        if (drawing && drawing->anchor && !drawing->hidden)
-            return {};
-    }
-
     const auto index = group.paragraphAt(previous->source);
-    const int oldLength = target.length();
     QTextCursor edit(target);
     auto *layout = document.documentLayout();
     const auto *table = edit.currentTable();
-    if (table && table->cellAt(edit).format().doubleProperty(TableCellMinimumHeight) > 0)
-        return {};
-    const bool canReusePages = !table;
+    const bool needsCellHeight = table && table->cellAt(edit).format().doubleProperty(TableCellMinimumHeight) > 0;
+    if (previous->affectedByPictureWrap || (needsCellHeight && group.hasWrappingPictures))
+        group.restorePictureFlow();
+    const int oldLength = target.length();
+    const bool canReusePages = !table && !previous->hasFloatingPictures && !previous->affectedByPictureWrap;
     const auto following = target.next();
     const auto oldBounds = canReusePages ? layout->blockBoundingRect(target) : QRectF();
     const auto oldFollowing = canReusePages && following.isValid() ? layout->blockBoundingRect(following) : QRectF();
     const auto format = displayBlockFormat(source);
     next.insertions.clear();
+    next.hasFloatingPictures = false;
     edit.beginEditBlock();
     edit.setPosition(target.position() + oldLength - 1, QTextCursor::KeepAnchor);
     edit.removeSelectedText();
     appendProjectedText(edit, source, format, next, group.availableSize, next.cellWidth);
+    if (needsCellHeight)
+        updateProjectedCellHeight(source, edit);
     edit.endEditBlock();
+    group.hasFloatingPictures |= next.hasFloatingPictures;
     // An unchanged line footprint keeps the downstream pagination and table
     // geometry valid. Avoid forcing Qt to count and lay out every page again.
     const auto bounds = canReusePages ? layout->blockBoundingRect(target) : QRectF();
-    const bool samePageGeometry = canReusePages && oldBounds.top() == bounds.top() && oldBounds.bottom() == bounds.bottom()
+    const bool samePageGeometry = canReusePages && !next.hasFloatingPictures
+        && oldBounds.top() == bounds.top() && oldBounds.bottom() == bounds.bottom()
         && (!following.isValid() || oldFollowing.top() == layout->blockBoundingRect(following).top());
 
     *group.paragraphIndex.at(index) = std::move(next);
@@ -214,7 +268,7 @@ std::optional<DocumentLayout::ProjectionUpdate> DocumentLayout::updateProjectedP
 bool DocumentLayout::updateProjectedParagraphBreak(qsizetype groupIndex) const
 {
     auto &group = m_groups.at(groupIndex);
-    if (!group.layout || group.hasWrappingPictures || !m_textChange)
+    if (!group.layout || !m_textChange)
         return false;
     const auto change = *m_textChange;
     const int blockDelta = m_body.blockCount() - m_sourceBlockCount;
@@ -270,21 +324,23 @@ bool DocumentLayout::updateProjectedParagraphBreak(qsizetype groupIndex) const
             return false;
         return !table || table->cellAt(firstBlock.position()) == table->cellAt(lastBlock.position());
     };
-    const bool inTable = QTextCursor(source).currentTable();
-    const qreal cellWidth = first->cellWidth;
-    const auto format = displayBlockFormat(source);
-    const auto tailFormat = split ? displayBlockFormat(sourceTail) : format;
-    const auto indented = [](const QTextBlockFormat &paragraph) {
-        return paragraph.leftMargin() > 0 || paragraph.rightMargin() > 0 || paragraph.textIndent() != 0;
-    };
-    if (inTable != (QTextCursor(target).currentTable() != nullptr) || !sameCell(source, sourceTail) || !sameCell(target, tail)
-        || (inTable && (cellWidth <= 0 || cellWidth != last->cellWidth || indented(format) || indented(tailFormat))))
-        return false;
-    if (const auto *table = QTextCursor(target).currentTable();
-        table && table->cellAt(target.position()).format().doubleProperty(TableCellMinimumHeight) > 0)
+    const auto *table = QTextCursor(target).currentTable();
+    if (bool(QTextCursor(source).currentTable()) != bool(table) || !sameCell(source, sourceTail) || !sameCell(target, tail))
         return false;
 
-    const int oldProjectedEnd = tail.position() + tail.length() - 1;
+    const auto paragraph = [&](const QTextBlock &block) {
+        const auto format = displayBlockFormat(block);
+        if (!table)
+            return CellParagraph{format, 0};
+        const TableLayout tableLayout(m_geometry);
+        const auto cell = table->cellAt(target.position());
+        const qreal width = qMax(1.0, tableLayout.cellContentWidth(*table, cell));
+        const qreal em = QFontMetricsF(m_body.defaultFont(), &m_device).height();
+        return fitCellParagraph(format, width, em);
+    };
+    const auto [format, cellWidth] = paragraph(source);
+    const auto [tailFormat, tailWidth] = split ? paragraph(sourceTail) : CellParagraph{format, cellWidth};
+
     if (!group.linesByPage.isEmpty()) {
         auto &document = *group.layout;
         const auto top = document.documentLayout()->blockBoundingRect(target).top();
@@ -293,11 +349,22 @@ bool DocumentLayout::updateProjectedParagraphBreak(qsizetype groupIndex) const
     shiftSourcePositions(groupIndex, last->source, shift);
     m_pageParagraph.reset();
 
-    // Reuse every paragraph outside the split or join, including the Qt
-    // blocks and their character formats. The document repaginates from here.
+    // Keep distant wrap repairs out of the split's edit block. Qt treats
+    // everything between the first and last change in a transaction as dirty.
+    group.restorePictureFlow();
+    const auto numbered = [this](const QTextBlock &block) {
+        const auto format = block.blockFormat();
+        return m_numbering.level({format.intProperty(DocumentBlock::NumberingId),
+                                  format.intProperty(DocumentBlock::NumberingLevel)}) != nullptr;
+    };
+    const bool renumber = numbered(source) || numbered(sourceTail) || numbered(target) || numbered(tail);
+    if (!updateListLabelsAfterBreak(source.blockNumber(), split, renumber))
+        return false;
+
+    // Reuse the other Qt blocks and their character formats.
     QTextCursor cursor(target);
     cursor.beginEditBlock();
-    cursor.setPosition(oldProjectedEnd, QTextCursor::KeepAnchor);
+    cursor.setPosition(tail.position() + tail.length() - 1, QTextCursor::KeepAnchor);
     cursor.removeSelectedText();
     cursor.setBlockFormat(m_geometry.paragraph(format));
     cursor.setBlockCharFormat(source.charFormat());
@@ -306,13 +373,15 @@ bool DocumentLayout::updateProjectedParagraphBreak(qsizetype groupIndex) const
     if (split) {
         cursor.insertBlock(m_geometry.paragraph(tailFormat), sourceTail.charFormat());
         const auto inserted = group.paragraphs.insert(std::next(first),
-            appendProjectedParagraph(cursor, sourceTail, tailFormat, group.availableSize, cellWidth));
+            appendProjectedParagraph(cursor, sourceTail, tailFormat, group.availableSize, tailWidth));
         group.paragraphIndex.insert(index + 1, inserted);
         group.canPaintLines &= inserted->canPaintLines;
     } else {
         group.paragraphs.erase(last);
         group.paragraphIndex.removeAt(tailIndex);
     }
+    if (table)
+        updateProjectedCellHeight(source, cursor);
     cursor.endEditBlock();
 
     return true;

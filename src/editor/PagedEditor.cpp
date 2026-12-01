@@ -4,6 +4,7 @@
 #include "editor/qt/DocumentAdapter.h"
 #include "editor/qt/PictureObject.h"
 #include "layout/table/TableWidths.h"
+#include "model/table/CellBorders.h"
 
 #include <QAbstractTextDocumentLayout>
 #include <QApplication>
@@ -32,6 +33,17 @@ QTextCharFormat insertionFormat(QTextCharFormat format)
     if (PictureObject::fromFormat(format)) {
         format = PictureObject::textFormat(format);
         format.clearProperty(DocumentAdapter::SourceRun);
+    } else if (format.isTableCellFormat()) {
+        // At the start of an empty cell Qt returns the cell marker's format.
+        format.clearProperty(QTextFormat::ObjectType);
+        format.clearProperty(QTextFormat::ObjectIndex);
+        format.clearProperty(QTextFormat::TextVerticalAlignment);
+        format.clearBackground();
+        for (int property = QTextFormat::TableCellRowSpan; property <= QTextFormat::TableCellRightBorderBrush; ++property)
+            format.clearProperty(property);
+        for (int property : {TableSourceCell, TableCellMinimumHeight, TableCellHeightRule, TableCellMetricEdits,
+                             CellBorders::Edited, CellBorders::DiagonalDown, CellBorders::DiagonalUp})
+            format.clearProperty(property);
     }
     format.clearProperty(RevisionMark::Property);
     return Reference::textFormat(format);
@@ -61,12 +73,6 @@ void drawPageGuides(QPainter &painter, const QRectF &body)
 {
     constexpr qreal mark = 20;
     painter.save();
-    QPen boundary(QColor(u"#b5b5b5"_s), 1, Qt::DashLine);
-    boundary.setCosmetic(true);
-    painter.setPen(boundary);
-    painter.drawLine(body.topLeft(), body.topRight());
-    painter.drawLine(body.bottomLeft(), body.bottomRight());
-
     QPen corner(QColor(u"#8b0000"_s));
     corner.setCosmetic(true);
     painter.setPen(corner);

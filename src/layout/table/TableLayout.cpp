@@ -257,32 +257,60 @@ QTextTable *TableLayout::appendPreview(QTextCursor &cursor, const Table &preview
     return table;
 }
 
-namespace {
-
-qreal editableCellTextHeight(const QTextTableCell &cell, const QTextDocument &document, qreal width)
+std::unique_ptr<QTextDocument> TableLayout::createCellDocument(const QTextDocument &parent, qreal textWidth)
 {
-    QTextDocument contents;
-    contents.setUndoRedoEnabled(false);
-    contents.setDocumentMargin(0);
-    contents.setDefaultFont(document.defaultFont());
-    contents.setDefaultTextOption(document.defaultTextOption());
-    contents.setUseDesignMetrics(document.useDesignMetrics());
-    contents.documentLayout()->setPaintDevice(document.documentLayout()->paintDevice());
-    contents.setTextWidth(width);
-    PictureObject::registerRenderer(contents);
+    auto contents = std::make_unique<QTextDocument>();
+    contents->setUndoRedoEnabled(false);
+    contents->setDocumentMargin(0);
+    contents->setDefaultFont(parent.defaultFont());
+    contents->setDefaultTextOption(parent.defaultTextOption());
+    contents->setUseDesignMetrics(parent.useDesignMetrics());
+    contents->documentLayout()->setPaintDevice(parent.documentLayout()->paintDevice());
+    contents->setTextWidth(textWidth);
+    contents->setLayoutEnabled(false);
+    return contents;
+}
 
+std::unique_ptr<QTextDocument> TableLayout::copyEditableCell(const QTextTableCell &cell,
+                                                           const QTextDocument &document, qreal width)
+{
+    auto contents = createCellDocument(document, width);
+    PictureObject::registerRenderer(*contents);
     auto selected = cell.firstCursorPosition();
     const auto paragraph = selected.blockFormat();
     const auto character = selected.blockCharFormat();
     selected.setPosition(cell.lastPosition(), QTextCursor::KeepAnchor);
-    QTextCursor copy(&contents);
+    QTextCursor copy(contents.get());
     copy.insertFragment(QTextDocumentFragment(selected));
     copy.setPosition(0);
     copy.setBlockFormat(paragraph);
     copy.setBlockCharFormat(character);
-    return contents.size().height();
+    contents->setLayoutEnabled(true);
+    return contents;
 }
 
+void TableLayout::updateEditableCellHeight(QTextTableCell target, const QTextTableCell &source,
+                                           qreal textWidth, qreal tablePadding) const
+{
+    const auto original = source.format().toTableCellFormat();
+    const qreal minimumHeight = original.doubleProperty(TableCellMinimumHeight);
+    if (minimumHeight <= 0 || source.rowSpan() != 1)
+        return;
+
+    const qreal top = original.hasProperty(QTextFormat::TableCellTopPadding) ? original.topPadding() : tablePadding;
+    const qreal bottom = original.hasProperty(QTextFormat::TableCellBottomPadding) ? original.bottomPadding() : tablePadding;
+    const auto &document = *target.firstCursorPosition().document();
+    const qreal naturalHeight = copyEditableCell(target, document, textWidth)->size().height() + top + bottom
+        + qCeil((original.topBorder() + original.bottomBorder()) / 2);
+    // The text remains editable even when it outgrows a fixed height in Word.
+    const qreal extra = qMax(0.0, minimumHeight - naturalHeight);
+    const qreal above = original.verticalAlignment() == QTextCharFormat::AlignBottom ? extra
+        : original.verticalAlignment() == QTextCharFormat::AlignMiddle ? extra / 2 : 0;
+    auto format = target.format().toTableCellFormat();
+    format.setTopPadding(m_geometry.length(top + above));
+    format.setBottomPadding(m_geometry.length(bottom + extra - above));
+    if (format != target.format())
+        target.setFormat(format);
 }
 
 QTextTable *TableLayout::appendEditable(QTextCursor &cursor, const QTextTable &source, qreal width, qreal em,
@@ -323,23 +351,7 @@ QTextTable *TableLayout::appendEditable(QTextCursor &cursor, const QTextTable &s
             to.setFormat(m_geometry.cell(cell));
             auto text = to.firstCursorPosition();
             writeCell(text, from, to, textWidth);
-            const qreal minimumHeight = cell.doubleProperty(TableCellMinimumHeight);
-            if (minimumHeight > 0 && from.rowSpan() == 1) {
-                const auto topPadding = cell.hasProperty(QTextFormat::TableCellTopPadding)
-                    ? cell.topPadding() : format.cellPadding();
-                const auto bottomPadding = cell.hasProperty(QTextFormat::TableCellBottomPadding)
-                    ? cell.bottomPadding() : format.cellPadding();
-                const auto naturalHeight = editableCellTextHeight(to, *cursor.document(), textWidth)
-                    + topPadding + bottomPadding + qCeil((cell.topBorder() + cell.bottomBorder()) / 2);
-                // Keep text reachable in the editor even when it outgrows an
-                // exact Word row. The DOCX writer retains the original rule.
-                const qreal extra = qMax(0.0, minimumHeight - naturalHeight);
-                const qreal above = cell.verticalAlignment() == QTextCharFormat::AlignBottom ? extra
-                    : cell.verticalAlignment() == QTextCharFormat::AlignMiddle ? extra / 2 : 0;
-                cell.setTopPadding(topPadding + above);
-                cell.setBottomPadding(bottomPadding + extra - above);
-                to.setFormat(m_geometry.cell(cell));
-            }
+            updateEditableCellHeight(to, from, textWidth, format.cellPadding());
         }
     }
     cursor.setPosition(table->lastPosition() + 1);

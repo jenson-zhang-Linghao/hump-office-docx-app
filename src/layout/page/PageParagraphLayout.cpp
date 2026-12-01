@@ -105,6 +105,8 @@ const DocumentLayout::PageParagraph *DocumentLayout::pageParagraphAt(int positio
 int DocumentLayout::pageForEditedParagraph(int position) const
 {
     ensurePages();
+    if (const auto *cell = pageCellAt(position))
+        return cell->page;
     const auto *paragraph = pageParagraphAt(position);
     return paragraph ? paragraph->page : -1;
 }
@@ -143,11 +145,12 @@ bool DocumentLayout::updatePageParagraph(qsizetype index) const
 {
     const auto &group = m_groups.at(index);
     const auto *active = m_pageParagraph ? &*m_pageParagraph : nullptr;
-    if (group.hasWrappingPictures || (active && active->group != index))
+    if (active && active->group != index)
         return false;
     const auto *original = active ? group.mappingAt(active->mapping.source) : nullptr;
     const auto edit = paragraphEdit(group, original ? active->mapping.length - original->length : 0);
-    if (!edit || (active && edit->previous != original) || !supportsIndependentLayout(edit->source))
+    if (!edit || (active && edit->previous != original) || edit->previous->affectedByPictureWrap
+        || !supportsIndependentLayout(edit->source))
         return false;
 
     const auto &document = *group.layout;
@@ -203,19 +206,22 @@ void DocumentLayout::ensurePreedit() const
     if (caret.rect.isEmpty())
         return;
 
-    const auto &group = groupAtPosition(position);
+    const auto *cell = pageCellAt(position);
+    const auto &group = cell ? cell->content : groupAtPosition(position);
     const auto *committed = pageParagraphAt(position);
     const auto *mapping = committed ? &committed->mapping : group.mappingAt(position);
     const auto &page = m_pages.at(caret.page);
     const auto font = group.document(m_body).defaultFont();
-    if (mapping && mapping->projectedBlock.isValid() && mapping->source == preedit.block.position() && !mapping->projectedBlockOffset
+    if (mapping && mapping->projectedBlock.isValid()
+        && mapping->source == preedit.block.position() && !mapping->projectedBlockOffset
         && supportsIndependentLayout(mapping->projectedBlock) && !isInRepeatingHeader(mapping->projectedBlock)) {
         const auto &block = mapping->projectedBlock;
         const auto &previous = committed ? *committed->layout : *block.layout();
         const auto offset = mapping->projectedOffset(preedit.offset);
+        const auto offsetInPage = cell ? cell->bounds.topLeft()
+            : QPointF(page.horizontalShift, -page.localPage * page.paper.height());
         const auto origin = committed ? committed->origin
-            : group.layout->documentLayout()->blockBoundingRect(block).topLeft()
-                + QPointF(page.horizontalShift, -page.localPage * page.paper.height());
+            : group.layout->documentLayout()->blockBoundingRect(block).topLeft() + offsetInPage;
         const auto text = committed ? previous.text() : block.text();
         const auto shapeFont = committed ? previous.font()
             : (text.isEmpty() ? block.charFormat().font().resolve(font) : font);
@@ -225,7 +231,7 @@ void DocumentLayout::ensurePreedit() const
         if (previous.lineCount() && origin.y() + previous.lineAt(0).y() >= 0
             && origin.y() + previous.lineAt(previous.lineCount() - 1).rect().bottom() <= page.paper.height()
             && fitLineSlots(*layout, previous)) {
-            const auto index = &group - m_groups.data();
+            const auto index = cell ? cell->group : &group - m_groups.data();
             m_preeditParagraph = PageParagraph{std::move(layout), *mapping, int(index), caret.page,
                                                block.position(), block.length() - 1, origin};
             return;

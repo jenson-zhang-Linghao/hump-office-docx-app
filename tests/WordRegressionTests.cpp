@@ -174,6 +174,7 @@ private slots:
     void editsMixedTextAndTableSelections();
     void selectsTextPicturesAndTablesTogether();
     void preservesTablePageBreakOnReopen();
+    void editsCrossParagraphBookmarksAndPreservesLeadingPageBreaks();
     void editsMergedTableOnLandscapePage();
     void editsVerticallyMergedTableOnContinuationPage();
     void insertsAfterTrailingPreviewTable();
@@ -3270,6 +3271,100 @@ void WordRegressionTests::keepsEditableLineAfterInsertedTable()
     QCOMPARE(editor.document().lastBlock().text(), u"Below"_s);
 }
 
+void WordRegressionTests::editsCrossParagraphBookmarksAndPreservesLeadingPageBreaks()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const auto path = directory.filePath(u"封面.docx"_s);
+    const auto savedPath = directory.filePath(u"封面编辑.docx"_s);
+    QString error;
+    DocxFile blank;
+    QTextDocument empty;
+    blank.populate(empty);
+    QVERIFY2(blank.save(path, empty, error), qPrintable(error));
+    ZipPackage original;
+    QVERIFY2(readZip(path, original, error), qPrintable(error));
+    const auto main = u"word/document.xml"_s;
+    original[main] = R"(
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+ <w:body>
+  <w:p><w:bookmarkStart w:id="1" w:name="_Toc1"/>
+   <w:r><w:rPr><w:b/><w:sz w:val="44"/></w:rPr><w:t>Project title</w:t></w:r>
+  </w:p>
+  <w:p><w:bookmarkStart w:id="2" w:name="_Toc2"/>
+   <w:r><w:t>Subtitle</w:t></w:r><w:bookmarkEnd w:id="1"/><w:bookmarkEnd w:id="2"/>
+  </w:p>
+  <w:p><w:r><w:br w:type="page"/></w:r><w:r><w:t>First chapter</w:t></w:r></w:p>
+  <w:p><w:r><w:t>First chapter text</w:t></w:r></w:p>
+  <w:p><w:r><w:lastRenderedPageBreak/><w:br w:type="page"/><w:t>Second chapter</w:t></w:r></w:p>
+  <w:p><w:r><w:t>Second chapter text</w:t></w:r></w:p>
+  <w:sectPr/>
+ </w:body>
+</w:document>)";
+    QVERIFY2(writeZip(path, original, error), qPrintable(error));
+
+    DocxFile file;
+    QVERIFY2(file.open(path, error), qPrintable(error));
+    PagedEditor editor;
+    editor.load(file);
+    const auto &document = editor.document();
+    const auto title = document.begin();
+    const auto subtitle = title.next();
+    const auto firstChapter = subtitle.next();
+    const auto secondChapter = firstChapter.next().next();
+    QCOMPARE(title.text(), u"Project title"_s);
+    QCOMPARE(subtitle.text(), u"Subtitle"_s);
+    QCOMPARE(firstChapter.text(), u"First chapter"_s);
+    QCOMPARE(secondChapter.text(), u"Second chapter"_s);
+    QCOMPARE(title.begin().fragment().charFormat().fontPointSize(), 22.0);
+    QCOMPARE(title.begin().fragment().charFormat().fontWeight(), int(QFont::Bold));
+    QVERIFY(!title.begin().fragment().charFormat().fontItalic());
+    for (const auto &block : {title, subtitle, firstChapter, secondChapter})
+        QVERIFY(!DocumentBlock::isProtected(block));
+    QCOMPARE(file.bookmarkSource(u"_Toc1"_s), 0);
+    QCOMPARE(file.bookmarkSource(u"_Toc2"_s), 1);
+    QCOMPARE(editor.pageCount(), 3);
+    editor.jumpToText(firstChapter.position());
+    QCOMPARE(editor.currentPage(), 2);
+    editor.jumpToText(secondChapter.position());
+    QCOMPARE(editor.currentPage(), 3);
+
+    QVERIFY2(file.save(savedPath, document, error), qPrintable(error));
+    ZipPackage unchanged;
+    QVERIFY2(readZip(savedPath, unchanged, error), qPrintable(error));
+    QCOMPARE(unchanged, original);
+
+    editor.jumpToText(title.position());
+    QTest::keyClicks(&editor, "Edited ");
+    editor.jumpToText(subtitle.position());
+    QTest::keyClicks(&editor, "Edited ");
+    editor.jumpToText(firstChapter.position());
+    editor.alignText(Qt::AlignHCenter);
+    editor.jumpToText(secondChapter.position());
+    editor.alignText(Qt::AlignHCenter);
+    QVERIFY2(file.save(savedPath, document, error), qPrintable(error));
+    ZipPackage edited;
+    QVERIFY2(readZip(savedPath, edited, error), qPrintable(error));
+    const auto body = edited.value(main);
+    QCOMPARE(body.count("bookmarkStart"), 2);
+    QCOMPARE(body.count("bookmarkEnd"), 2);
+    QCOMPARE(body.count("pageBreakBefore"), 2);
+    QVERIFY(!body.contains("w:type=\"page\""));
+
+    DocxFile reopened;
+    QVERIFY2(reopened.open(savedPath, error), qPrintable(error));
+    editor.load(reopened);
+    QCOMPARE(document.begin().text(), u"Edited Project title"_s);
+    QCOMPARE(document.begin().next().text(), u"Edited Subtitle"_s);
+    QCOMPARE(reopened.bookmarkSource(u"_Toc1"_s), 0);
+    QCOMPARE(reopened.bookmarkSource(u"_Toc2"_s), 1);
+    QCOMPARE(editor.pageCount(), 3);
+    editor.jumpToText(document.find(u"First chapter"_s).selectionStart());
+    QCOMPARE(editor.currentPage(), 2);
+    editor.jumpToText(document.find(u"Second chapter"_s).selectionStart());
+    QCOMPARE(editor.currentPage(), 3);
+}
+
 void WordRegressionTests::preservesTablePageBreakOnReopen()
 {
     QTemporaryDir directory;
@@ -5008,9 +5103,13 @@ void WordRegressionTests::insertsAndEditsTableCells()
     commit.setCommitString(u"中文"_s);
     QApplication::sendEvent(&editor, &commit);
     QCOMPARE(table->cellAt(0, 0).firstCursorPosition().block().text(), u"中文"_s);
+    QCOMPARE(table->cellAt(0, 0).firstCursorPosition().block().begin().fragment().charFormat().objectType(),
+             int(QTextFormat::NoObject));
     QTest::keyClick(&editor, Qt::Key_Tab);
     QTest::keyClicks(&editor, "English");
     QCOMPARE(table->cellAt(0, 1).firstCursorPosition().block().text(), u"English"_s);
+    QCOMPARE(table->cellAt(0, 1).firstCursorPosition().block().begin().fragment().charFormat().objectType(),
+             int(QTextFormat::NoObject));
     QTest::keyClick(&editor, Qt::Key_Backtab, Qt::ShiftModifier);
     QTest::keyClick(&editor, Qt::Key_Backspace);
     QCOMPARE(table->cellAt(0, 0).firstCursorPosition().block().text(), u"中文"_s);

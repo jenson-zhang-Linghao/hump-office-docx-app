@@ -332,10 +332,11 @@ void Styles::apply(const QString &id, Paragraph *paragraph, QTextCharFormat &tex
     }
 }
 
-static bool simpleRun(const QDomElement &run, bool deleted = false)
+static bool simpleRun(const QDomElement &run, bool deleted = false, const QDomElement &leadingPageBreak = {})
 {
     for (auto item = run.firstChildElement(); !item.isNull(); item = item.nextSiblingElement()) {
-        if (isWord(item, u"rPr") || isWord(item, deleted ? u"delText" : u"t") || isWord(item, u"tab") || isWord(item, u"cr")
+        if (item == leadingPageBreak
+            || isWord(item, u"rPr") || isWord(item, deleted ? u"delText" : u"t") || isWord(item, u"tab") || isWord(item, u"cr")
             || isWord(item, u"lastRenderedPageBreak"))
             continue;
         if (isWord(item, u"br") && (attr(item, u"type").isEmpty() || attr(item, u"type") == u"textWrapping")
@@ -521,7 +522,8 @@ static QString commentReference(const QDomElement &run)
     return id;
 }
 
-bool simpleParagraph(const QDomElement &paragraph, const Styles &styles)
+bool simpleParagraph(const QDomElement &paragraph, const Styles &styles,
+                     const QDomElement &leadingPageBreak, const QSet<QString> &crossParagraphBookmarks)
 {
     QSet<QString> bookmarks;
     QSet<QString> comments;
@@ -533,8 +535,7 @@ bool simpleParagraph(const QDomElement &paragraph, const Styles &styles)
         // retains them when an unchanged paragraph is saved.
         if (isWord(item, u"pPr") || isWord(item, u"proofErr"))
             continue;
-        // Only paired bookmarks around the paragraph can be restored without
-        // tracking an editable position for every bookmark boundary.
+        // The writer can restore range markers at the edges of each paragraph.
         if (isWord(item, u"bookmarkStart")) {
             const auto id = attr(item, u"id");
             if (hasContent || hasEndBookmark || id.isEmpty() || bookmarks.contains(id))
@@ -543,7 +544,8 @@ bool simpleParagraph(const QDomElement &paragraph, const Styles &styles)
             continue;
         }
         if (isWord(item, u"bookmarkEnd")) {
-            if (!bookmarks.remove(attr(item, u"id")))
+            const auto id = attr(item, u"id");
+            if (!bookmarks.remove(id) && !crossParagraphBookmarks.contains(id))
                 return false;
             hasEndBookmark = true;
             continue;
@@ -570,7 +572,7 @@ bool simpleParagraph(const QDomElement &paragraph, const Styles &styles)
         if (hasEndBookmark)
             return false;
         hasContent = true;
-        if (isWord(item, u"r") && (simpleRun(item) || !simpleNoteReference(item).isNull()))
+        if (isWord(item, u"r") && (simpleRun(item, false, leadingPageBreak) || !simpleNoteReference(item).isNull()))
             continue;
         if (isWord(item, u"smartTag") && simpleSmartTag(item))
             continue;
@@ -600,10 +602,10 @@ bool simpleParagraph(const QDomElement &paragraph, const Styles &styles)
         if (!picture)
             return false;
     }
-    return bookmarks.isEmpty() && comments.isEmpty() && pendingComments.isEmpty();
+    return (bookmarks - crossParagraphBookmarks).isEmpty() && comments.isEmpty() && pendingComments.isEmpty();
 }
 
-static QString runText(const QDomElement &run, bool deleted = false)
+static QString runText(const QDomElement &run, bool deleted = false, const QDomElement &leadingPageBreak = {})
 {
     QString result;
     for (auto item = run.firstChildElement(); !item.isNull(); item = item.nextSiblingElement()) {
@@ -611,7 +613,7 @@ static QString runText(const QDomElement &run, bool deleted = false)
             result += item.text();
         else if (isWord(item, u"tab"))
             result += u'\t';
-        else if (isWord(item, u"br") || isWord(item, u"cr"))
+        else if (item != leadingPageBreak && (isWord(item, u"br") || isWord(item, u"cr")))
             result += QChar::LineSeparator;
     }
     return result;
@@ -629,15 +631,39 @@ void previewText(const QDomElement &element, QString &text)
         previewText(item, text);
 }
 
-bool containsPageBreak(const QDomElement &paragraph)
+static bool isPageBreak(const QDomElement &item)
 {
+    return isWord(item, u"br") && attr(item, u"type") == u"page";
+}
+
+ParagraphPageBreak readParagraphPageBreak(const QDomElement &paragraph)
+{
+    ParagraphPageBreak result;
+    bool hasContent = false;
     for (auto run = paragraph.firstChildElement(); !run.isNull(); run = run.nextSiblingElement()) {
+        if (!isWord(run, u"r")) {
+            const auto name = localName(run.tagName());
+            if ((name != u"pPr" && name != u"bookmarkStart" && name != u"bookmarkEnd" && name != u"proofErr")
+                || !isWord(run, name))
+                hasContent = true;
+            continue;
+        }
         for (auto item = run.firstChildElement(); !item.isNull(); item = item.nextSiblingElement()) {
-            if (isWord(item, u"br") && attr(item, u"type") == u"page")
-                return true;
+            if (isPageBreak(item)) {
+                if (result.present)
+                    return {true, {}};
+                result.present = true;
+                if (!hasContent)
+                    result.leading = item;
+            } else if (!isWord(item, u"rPr") && !isWord(item, u"lastRenderedPageBreak")
+                       && !(isWord(item, u"t") && item.text().isEmpty())) {
+                hasContent = true;
+            }
         }
     }
-    return false;
+    if (!hasContent)
+        result.leading.clear();
+    return result;
 }
 
 void readParagraphStyle(const Styles &styles, const QDomElement &properties, Paragraph &paragraph)
@@ -699,7 +725,7 @@ static QList<Run> applyPageField(const QString &instruction, QList<Run> result,
 }
 
 QList<Run> readDisplayRuns(const QDomElement &paragraph, const Styles &styles,
-                               const QTextCharFormat &baseFormat)
+                          const QTextCharFormat &baseFormat, const QDomElement &leadingPageBreak)
 {
     struct Field
     {
@@ -757,7 +783,7 @@ QList<Run> readDisplayRuns(const QDomElement &paragraph, const Styles &styles,
                         append({{token.text(), format, PageField::None, {}}});
                     } else if (isWord(token, u"tab") || isWord(token, u"ptab")) {
                         append({{QString(u'\t'), format, PageField::None, {}}});
-                    } else if (isWord(token, u"br") || isWord(token, u"cr")) {
+                    } else if (token != leadingPageBreak && (isWord(token, u"br") || isWord(token, u"cr"))) {
                         append({{QString(QChar::LineSeparator), format, PageField::None, {}}});
                     } else if (const auto drawing = displayDrawing(token)) {
                         append({{{}, format, PageField::None, {}, -1, drawing}});
@@ -776,7 +802,7 @@ QList<Run> readDisplayRuns(const QDomElement &paragraph, const Styles &styles,
 }
 
 QList<Run> readEditableRuns(const QDomElement &paragraph, const Styles &styles,
-                            const QTextCharFormat &format, QList<RunSource> &sources)
+                            const QTextCharFormat &format, QList<RunSource> &sources, const QDomElement &leadingPageBreak)
 {
     QList<Run> result;
     QStringList comments;
@@ -885,14 +911,14 @@ QList<Run> readEditableRuns(const QDomElement &paragraph, const Styles &styles,
             if (!isWord(run, u"r"))
                 continue;
         }
-        const auto text = runText(run, RevisionMark::from(format).isDeletion());
+        const auto text = runText(run, RevisionMark::from(format).isDeletion(), leadingPageBreak);
         const auto picture = text.isEmpty() ? pictureRun(run, styles) : nullptr;
         if (text.isEmpty() && !picture)
             continue;
         auto runFormat = readRunStyle(styles, run, format);
         annotate(runFormat);
         result.append({text, runFormat, PageField::None, {}, int(sources.size()), picture});
-        sources.append({run, text, runFormat, picture});
+        sources.append({run, text, runFormat, picture, {}, leadingPageBreak.parentNode() == run});
     }
     return result;
 }
@@ -947,8 +973,18 @@ static QDomElement writeRun(QDomDocument &xml, const Run &run, const QList<RunSo
 {
     const auto *source = sourceForRun(run, sources);
     if (source && source->picture == run.picture && source->text == run.text
-        && (run.picture || source->format == run.format))
-        return xml.importNode(source->element, true).toElement();
+        && (run.picture || source->format == run.format)) {
+        auto result = xml.importNode(source->element, true).toElement();
+        if (source->omitLeadingPageBreak) {
+            for (auto item = result.firstChildElement(); !item.isNull(); item = item.nextSiblingElement()) {
+                if (isPageBreak(item)) {
+                    result.removeChild(item);
+                    break;
+                }
+            }
+        }
+        return result;
+    }
     if (run.picture) {
         if (source && source->picture && source->picture->shape.has_value() == run.picture->shape.has_value()) {
             const auto changed = pictures.rewrite(xml, source->element, *source->picture, *run.picture);
@@ -1175,7 +1211,7 @@ QDomElement writeParagraph(QDomDocument &xml, const Paragraph &paragraph, const 
             value = u"both"_s;
         setProperty(xml, properties, u"jc", value, ParagraphOrder);
     }
-    if (paragraph.format.pageBreakPolicy() != original.pageBreakPolicy()) {
+    if (paragraph.format.pageBreakPolicy() != original.pageBreakPolicy() || (source && source->leadingPageBreak)) {
         const bool before = paragraph.format.pageBreakPolicy().testFlag(QTextFormat::PageBreak_AlwaysBefore);
         setProperty(xml, properties, u"pageBreakBefore", before ? u"1"_s : u"0"_s, ParagraphOrder);
     }

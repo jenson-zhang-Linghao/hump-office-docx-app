@@ -11,10 +11,34 @@
 #include <cmath>
 #include <utility>
 
+void DocumentLayout::LayoutGroup::restorePictureFlow()
+{
+    if (wrappedParagraphs.isEmpty())
+        return;
+
+    QTextCursor transaction(layout.get());
+    transaction.beginEditBlock();
+    for (auto &wrapped : wrappedParagraphs) {
+        auto &mapping = *wrapped.paragraph;
+        QTextCursor cursor(mapping.projectedBlock);
+        const int start = mapping.projectedPosition();
+        for (auto range = wrapped.addedRanges.crbegin(); range != wrapped.addedRanges.crend(); ++range) {
+            cursor.setPosition(start + range->first);
+            cursor.setPosition(start + range->first + range->second, QTextCursor::KeepAnchor);
+            cursor.removeSelectedText();
+        }
+        cursor.setBlockFormat(wrapped.format);
+        mapping.insertions = std::move(wrapped.originalInsertions);
+    }
+    transaction.endEditBlock();
+    wrappedParagraphs.clear();
+}
+
 QList<PlacedPicture> DocumentLayout::placePictures(const PageSection &section, LayoutGroup &group) const
 {
     if (!group.layout)
         return {};
+    group.restorePictureFlow();
     auto &document = *group.layout;
     auto *layout = document.documentLayout();
     const TableLayout tableLayout(m_geometry);
@@ -30,8 +54,9 @@ QList<PlacedPicture> DocumentLayout::placePictures(const PageSection &section, L
         std::optional<QTextTableCell> cell;
     };
     QList<Candidate> candidates;
-    for (const auto &mapping : group.paragraphs) {
-        if (mapping.table)
+    for (auto &mapping : group.paragraphs) {
+        mapping.affectedByPictureWrap = false;
+        if (!mapping.hasFloatingPictures)
             continue;
         const auto block = m_body.findBlock(mapping.source);
         for (auto entry = block.begin(); !entry.atEnd(); ++entry) {
@@ -55,8 +80,10 @@ QList<PlacedPicture> DocumentLayout::placePictures(const PageSection &section, L
             }
         }
     }
-    if (candidates.isEmpty())
+    if (candidates.isEmpty()) {
+        group.hasWrappingPictures = false;
         return {};
+    }
     const auto place = [&](const Candidate &candidate) {
         const auto block = candidate.marker.block();
         const auto paragraph = layout->blockBoundingRect(block);
@@ -127,6 +154,14 @@ QList<PlacedPicture> DocumentLayout::placePictures(const PageSection &section, L
         return placed;
     }
 
+    const auto wrappingBounds = [](const PlacedPicture &picture) {
+        return picture.picture->anchor->wrap == PictureWrap::None ? QRectF() : AnchorLayout::wrapBounds(picture);
+    };
+    QList<QRectF> wrapBounds;
+    wrapBounds.reserve(placed.size());
+    for (const auto &picture : placed)
+        wrapBounds.append(wrappingBounds(picture));
+
     qsizetype nextAnchor = 0;
     for (auto &mapping : group.paragraphs) {
         while (nextAnchor < candidates.size() && candidates.at(nextAnchor).source < mapping.source + mapping.length) {
@@ -137,13 +172,18 @@ QList<PlacedPicture> DocumentLayout::placePictures(const PageSection &section, L
                 && anchor.horizontal.reference != AnchorReference::Character) {
                 placed[nextAnchor] = place(candidate);
                 avoidOverlap(int(nextAnchor));
+                wrapBounds[nextAnchor] = wrappingBounds(placed.at(nextAnchor));
             }
             ++nextAnchor;
         }
         if (mapping.table)
             continue;
         const auto block = mapping.projectedBlock;
-        if (block.length() <= 1)
+        const auto original = layout->blockBoundingRect(block);
+        const auto intersectsParagraph = [&](const QRectF &bounds) {
+            return !bounds.isNull() && bounds.top() < original.bottom() && bounds.bottom() > original.top();
+        };
+        if (std::ranges::none_of(wrapBounds, intersectsParagraph))
             continue;
         const auto *table = QTextCursor(block).currentTable();
         std::optional<QTextTableCell> cell;
@@ -152,19 +192,18 @@ QList<PlacedPicture> DocumentLayout::placePictures(const PageSection &section, L
             if (hit.isValid())
                 cell = hit;
         }
-        const auto original = layout->blockBoundingRect(block);
         QList<PlacedPicture> obstacles;
+        bool wrapsParagraph = false;
         for (int i = 0; i < candidates.size(); ++i) {
             const auto &picture = placed.at(i);
             if (picture.picture->anchor->wrap == PictureWrap::None
                 || candidates.at(i).cell != cell)
                 continue;
             obstacles.append(picture);
+            wrapsParagraph |= intersectsParagraph(wrapBounds.at(i));
         }
-        if (std::ranges::none_of(obstacles, [&](const PlacedPicture &picture) {
-            const auto bounds = AnchorLayout::wrapBounds(picture);
-            return bounds.top() < original.bottom() && bounds.bottom() > original.top();
-        }))
+        mapping.affectedByPictureWrap = wrapsParagraph;
+        if (!mapping.affectedByPictureWrap || block.length() <= 1)
             continue;
         const auto format = block.blockFormat();
         const qreal x = table ? original.left() : body.left();
@@ -182,6 +221,7 @@ QList<PlacedPicture> DocumentLayout::placePictures(const PageSection &section, L
         flowed.setAlignment(Qt::AlignLeft);
         cursor.setBlockFormat(flowed);
         auto before = mapping.insertions;
+        LayoutGroup::WrappedParagraph wrapped{&mapping, format, mapping.insertions, {}};
         const int projectedStart = mapping.projectedPosition();
         int added = 0;
         for (const auto &insertion : insertions) {
@@ -190,6 +230,7 @@ QList<PlacedPicture> DocumentLayout::placePictures(const PageSection &section, L
             cursor.setPosition(projectedStart + projected);
             AnchorFlow::insert(cursor, insertion);
             const int count = cursor.position() - projectedStart - projected;
+            wrapped.addedRanges.append({projected, count});
             for (int i = 0; i < count; ++i)
                 before.append({source, projected + i});
             for (qsizetype i = 0; i < mapping.insertions.size(); ++i) {
@@ -200,6 +241,7 @@ QList<PlacedPicture> DocumentLayout::placePictures(const PageSection &section, L
         }
         std::ranges::stable_sort(before, {}, &PositionMapping::InsertedCharacter::projected);
         mapping.insertions = std::move(before);
+        group.wrappedParagraphs.append(std::move(wrapped));
         cursor.endEditBlock();
     }
     for (int i = 0; i < placed.size(); ++i) {

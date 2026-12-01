@@ -96,7 +96,8 @@ QList<Line> DocumentLayout::linesForParagraph(int position) const
     ensurePreedit();
     if (m_groups.empty() || position < 0 || position >= m_body.characterCount())
         return {};
-    const auto &group = groupAtPosition(position);
+    const auto *cell = pageCellAt(position);
+    const auto &group = cell ? cell->content : groupAtPosition(position);
     const auto *mapping = group.mappingAt(position);
     if (mapping && mapping->table)
         return {};
@@ -132,8 +133,24 @@ QList<Line> DocumentLayout::linesForParagraph(int position) const
     const auto *layout = block.layout();
     QList<Line> lines;
     lines.reserve(layout->lineCount());
-    for (int index = 0; index < layout->lineCount(); ++index)
-        lines.append(describeLine(group, block, layout->lineAt(index), origin));
+    for (int index = 0; index < layout->lineCount(); ++index) {
+        const auto line = layout->lineAt(index);
+        if (!cell) {
+            lines.append(describeLine(group, block, line, origin));
+            continue;
+        }
+        Line result;
+        result.paragraphPosition = mapping->source;
+        result.startPosition = group.sourcePosition(block.position() + line.textStart());
+        result.endPosition = group.sourcePosition(block.position() + qMin(line.textStart() + line.textLength(), block.length() - 1));
+        result.indexInParagraph = index;
+        result.lastInParagraph = index + 1 == layout->lineCount();
+        result.pageIndex = cell->page;
+        result.box = line.rect().translated(cell->bounds.topLeft() + origin);
+        result.baseline = result.box.top() + line.ascent();
+        result.textWidth = line.naturalTextWidth();
+        lines.append(result);
+    }
     return lines;
 }
 
@@ -165,6 +182,8 @@ DocumentLayout::CursorLocation DocumentLayout::locateCommittedCursor(int positio
 {
     if (m_groups.empty() || position < 0 || position >= m_body.characterCount())
         return {};
+    if (const auto *cell = pageCellAt(position))
+        return cell->caret(position);
     if (const auto *paragraph = pageParagraphAt(position)) {
         const auto caret = paragraph->caret(position);
         if (!caret.rect.isEmpty())
@@ -232,6 +251,16 @@ int DocumentLayout::positionAt(int index, QPointF point, int fallback) const
     point.setX(qBound(0.0, point.x() - page.horizontalShift, page.paper.width()));
     point.setY(page.localPage * page.paper.height() + qBound(0.0, point.y(), page.paper.height() - 0.01));
     const int hit = group.document(m_body).documentLayout()->hitTest(point, Qt::FuzzyHit);
+    if (m_pageCell && m_pageCell->page == index
+        && ((hit >= m_pageCell->projected.firstPosition() && hit <= m_pageCell->projected.lastPosition())
+            || m_pageCell->bounds.contains(local))) {
+        const int source = m_pageCell->sourcePosition(local);
+        const auto *preedit = m_preeditParagraph ? &*m_preeditParagraph : nullptr;
+        if (preedit && preedit->page == index && source >= preedit->mapping.source
+            && source < preedit->mapping.source + preedit->mapping.length)
+            return preedit->sourcePosition(local.x(), local.y());
+        return source;
+    }
     for (const auto *paragraph : {m_preeditParagraph ? &*m_preeditParagraph : nullptr,
                                  m_pageParagraph ? &*m_pageParagraph : nullptr}) {
         if (paragraph && paragraph->page == index && hit >= paragraph->oldProjectedStart
@@ -245,6 +274,14 @@ int DocumentLayout::verticalPosition(int position, int direction, qreal column, 
 {
     ensurePages();
     if (!byPage) {
+        if (const auto *cell = pageCellAt(position)) {
+            QTextCursor cursor(cell->content.layout.get());
+            cursor.setPosition(cell->content.project(position));
+            cursor.setVerticalMovementX(qRound(m_pages.at(cell->page).body.left() + column - cell->bounds.left()));
+            if (cursor.movePosition(direction < 0 ? QTextCursor::Up : QTextCursor::Down))
+                return cell->content.sourcePosition(cursor.position());
+            return position;
+        }
         if (const auto *paragraph = pageParagraphAt(position)) {
             const auto &layout = *paragraph->layout;
             const int offset = paragraph->mapping.projectedOffset(position - paragraph->mapping.source);
@@ -314,6 +351,15 @@ void DocumentLayout::moveVisualCursor(QTextCursor &cursor, QTextCursor::MoveOper
 {
     if (cursor.isNull() || cursor.document() != &m_body)
         return;
+    ensurePages();
+    if (const auto *cell = pageCellAt(cursor.position())) {
+        QTextCursor local(cell->content.layout.get());
+        local.setPosition(cell->content.project(cursor.position()));
+        if (local.movePosition(operation)) {
+            cursor.setPosition(cell->content.sourcePosition(local.position()), mode);
+            return;
+        }
+    }
     ensurePages(true);
     const auto *group = m_groups.empty() ? nullptr : &groupAtPosition(cursor.position());
     if (!group || !group->layout) {

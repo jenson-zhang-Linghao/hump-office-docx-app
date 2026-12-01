@@ -8,6 +8,7 @@
 
 #include <QDomDocument>
 #include <QMap>
+#include <QSet>
 
 namespace Docx {
 
@@ -18,6 +19,7 @@ struct RunSource
     QTextCharFormat format;
     PictureRef picture;
     QDomElement hyperlink;
+    bool omitLeadingPageBreak = false;
 };
 
 struct BlockSource
@@ -26,6 +28,13 @@ struct BlockSource
     Paragraph snapshot;
     bool protectedContent = false;
     DocumentStatistics protectedStatistics;
+    bool leadingPageBreak = false;
+};
+
+struct ParagraphPageBreak
+{
+    bool present = false;
+    QDomElement leading;
 };
 
 struct Styles
@@ -47,15 +56,17 @@ struct WrittenBlock
     QDomElement unchangedSource;
 };
 
-bool simpleParagraph(const QDomElement &paragraph, const Styles &styles);
+bool simpleParagraph(const QDomElement &paragraph, const Styles &styles,
+                     const QDomElement &leadingPageBreak = {}, const QSet<QString> &crossParagraphBookmarks = {});
 void previewText(const QDomElement &element, QString &text);
-bool containsPageBreak(const QDomElement &paragraph);
+ParagraphPageBreak readParagraphPageBreak(const QDomElement &paragraph);
 void readParagraphStyle(const Styles &styles, const QDomElement &properties, Paragraph &paragraph);
 Numbering readNumbering(const QDomDocument &xml);
 QList<Run> readDisplayRuns(const QDomElement &paragraph, const Styles &styles,
-                             const QTextCharFormat &textFormat);
+                          const QTextCharFormat &textFormat, const QDomElement &leadingPageBreak = {});
 QList<Run> readEditableRuns(const QDomElement &paragraph, const Styles &styles,
-                            const QTextCharFormat &format, QList<RunSource> &sources);
+                            const QTextCharFormat &format, QList<RunSource> &sources,
+                            const QDomElement &leadingPageBreak = {});
 QDomElement writeParagraph(QDomDocument &xml, const Paragraph &paragraph, const BlockSource *source,
                            bool keepAttributes, const QList<RunSource> &runs, PictureWriter &pictures);
 

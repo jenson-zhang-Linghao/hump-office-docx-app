@@ -160,16 +160,13 @@ void DocumentLayout::appendProjectedText(QTextCursor &cursor, const QTextBlock &
     QTextCharFormat previousEastAsianFormat;
     mapping.canPaintLines = block.isVisible() && !protectedBlock && !block.textList()
         && blockFormat.background().style() == Qt::NoBrush;
-    const auto label = m_listLabels.value(block.blockNumber());
+    const auto label = blockFormat.intProperty(DocumentBlock::NumberingId)
+        ? m_listLabels.value(block.blockNumber()) : QString();
     if (!label.isEmpty()) {
-        auto labelFormat = block.charFormat();
-        if (const auto *level = m_numbering.level({blockFormat.intProperty(DocumentBlock::NumberingId),
-                                                   blockFormat.intProperty(DocumentBlock::NumberingLevel)}))
-            labelFormat.merge(level->runFormat);
         mapping.canPaintLines = false;
         for (int i = 0; i < label.size(); ++i)
             mapping.insertions.append({0, i});
-        cursor.insertText(label, labelFormat);
+        cursor.insertText(label, listLabelFormat(block));
     } else if (block.length() == 1 && !blockFormat.boolProperty(DocumentBlock::TableSeparator)) {
         const auto preceding = block.previous();
         const auto *table = preceding.isValid() ? QTextCursor(preceding).currentTable() : nullptr;

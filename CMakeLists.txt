@@ -29,6 +29,7 @@ add_library(humpk_word_core STATIC
     src/model/reference/References.cpp
     src/layout/page/PagePainting.cpp
     src/layout/table/DocumentTableLayout.cpp
+    src/layout/table/PageCellLayout.cpp
     src/layout/table/TableLayout.cpp
     src/layout/table/TableResizeLayout.cpp
     src/layout/text/LayoutPositions.cpp

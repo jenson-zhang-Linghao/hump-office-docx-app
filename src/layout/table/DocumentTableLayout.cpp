@@ -13,6 +13,8 @@ qreal DocumentLayout::cellContentWidth(int position) const
     ensurePages();
     if (m_groups.empty())
         return 0;
+    if (const auto *cell = pageCellAt(position))
+        return cell->bounds.width();
     const auto &group = groupAtPosition(position);
     QTextCursor cursor(&group.document(m_body));
     const auto *paragraph = pageParagraphAt(position);
@@ -270,9 +272,76 @@ void DocumentLayout::placeTableGridlines(const LayoutGroup &group, const QTextDo
     }
 }
 
-void DocumentLayout::placeTablePageBorders(const LayoutGroup &group, const QTextDocument &document,
-                                            int pageCount, qreal height) const
+namespace {
+
+qreal tableRowTop(const QTextTable &table, int row, const QTextTableFormat &tableFormat,
+                  const QAbstractTextDocumentLayout *layout, const QtTextGeometry &geometry)
 {
+    qreal top = std::numeric_limits<qreal>::infinity();
+    for (int col = 0; col < table.columns(); ++col) {
+        const auto cell = table.cellAt(row, col);
+        if (cell.row() != row || cell.column() != col)
+            continue;
+        const auto block = cell.firstCursorPosition().block();
+        const auto format = cell.format().toTableCellFormat();
+        const auto origin = layout->blockBoundingRect(block).topLeft() - block.layout()->position();
+        const auto padding = format.hasProperty(QTextFormat::TableCellTopPadding)
+            ? format.topPadding() : tableFormat.cellPadding();
+        top = qMin(top, origin.y()
+            - geometry.documentLength(padding + format.topBorder() / 2));
+    }
+    return top;
+}
+
+void appendPageBorders(QList<DocumentLayout::TableStroke> &strokes, const QTextTable &table, int row, qreal edge,
+                       bool top, const QTextTableFormat &tableFormat, const QAbstractTextDocumentLayout *layout,
+                       const QtTextGeometry &geometry)
+{
+    for (int col = 0; col < table.columns();) {
+        const auto cell = table.cellAt(row, col);
+        col += cell.columnSpan();
+        const auto format = cell.format().toTableCellFormat();
+        auto pen = CellBorders::pen(format, top ? 0 : 2);
+        if (pen.style() == Qt::NoPen)
+            continue;
+        pen.setWidthF(geometry.documentLength(pen.widthF()));
+        pen.setCapStyle(Qt::FlatCap);
+        const auto block = cell.firstCursorPosition().block();
+        const auto bounds = layout->blockBoundingRect(block);
+        const auto leftPadding = format.hasProperty(QTextFormat::TableCellLeftPadding)
+            ? format.leftPadding() : tableFormat.cellPadding();
+        const auto rightPadding = format.hasProperty(QTextFormat::TableCellRightPadding)
+            ? format.rightPadding() : tableFormat.cellPadding();
+        const auto left = bounds.left() - block.layout()->position().x()
+            - geometry.documentLength(leftPadding + format.leftBorder());
+        const auto right = bounds.right() + block.blockFormat().rightMargin()
+            + geometry.documentLength(rightPadding + format.rightBorder() / 2);
+        const auto append = [&](qreal inset) {
+            const auto y = top ? edge + inset : edge - inset;
+            strokes.append({QLineF(left, y, right, y), pen});
+        };
+        const qreal width = pen.widthF();
+        const auto style = top ? format.topBorderStyle() : format.bottomBorderStyle();
+        if (style == QTextFrameFormat::BorderStyle_Double && width >= 3) {
+            pen.setWidthF(width / 3);
+            append(width * 5 / 6);
+            append(width / 6);
+        } else {
+            append(width / 2);
+        }
+    }
+}
+
+}
+
+void DocumentLayout::placeTablePageBorders(LayoutGroup &group, const QTextDocument &document, qreal height) const
+{
+    group.indexedTablePages.clear();
+    group.tableDecorations.clear();
+    const int pageCount = group.pageCount;
+    if (pageCount <= 1)
+        return;
+
     auto *layout = document.documentLayout();
     const auto place = [&](QTextTable &table) {
         const auto frame = layout->frameBoundingRect(&table);
@@ -282,23 +351,22 @@ void DocumentLayout::placeTablePageBorders(const LayoutGroup &group, const QText
         if (firstPage == lastPage || !tableFormat.borderCollapse())
             return;
 
-        // Use the origins of the projected cells to find the row touching
-        // each page break. A vertical merge can start on an earlier page.
-        QList<qreal> rowTops(table.rows(), std::numeric_limits<qreal>::infinity());
-        for (int row = 0; row < table.rows(); ++row) {
-            for (int col = 0; col < table.columns(); ++col) {
-                const auto cell = table.cellAt(row, col);
-                if (cell.row() != row || cell.column() != col)
-                    continue;
-                const auto block = cell.firstCursorPosition().block();
-                const auto format = cell.format().toTableCellFormat();
-                const auto origin = layout->blockBoundingRect(block).topLeft() - block.layout()->position();
-                const auto padding = format.hasProperty(QTextFormat::TableCellTopPadding)
-                    ? format.topPadding() : tableFormat.cellPadding();
-                rowTops[row] = qMin(rowTops.at(row), origin.y()
-                    - m_geometry.documentLength(padding + format.topBorder() / 2));
+        // Ordinary long tables have monotone row tops, so a page edge can
+        // find its row without visiting the other cells in the table.
+        if (table.rows() >= 256 && table.parentFrame() == document.rootFrame() && table.childFrames().isEmpty()) {
+            const auto entry = std::ranges::find(group.editableTables, &table, &LayoutGroup::EditableTable::table);
+            if (entry != group.editableTables.cend() && !entry->hasVerticalMerge) {
+                group.indexedTablePages.append({&table, frame.bottom(), firstPage, lastPage});
+                return;
             }
         }
+
+        // Use the origins of the projected cells to find the row touching
+        // each page break. A vertical merge can start on an earlier page.
+        QList<qreal> rowTops;
+        rowTops.reserve(table.rows());
+        for (int row = 0; row < table.rows(); ++row)
+            rowTops.append(tableRowTop(table, row, tableFormat, layout, m_geometry));
 
         const auto lastRowBefore = [&](int row, qreal y) {
             for (int nextRow = row + 1; nextRow < table.rows(); ++nextRow) {
@@ -310,42 +378,6 @@ void DocumentLayout::placeTablePageBorders(const LayoutGroup &group, const QText
                 row = nextRow;
             }
             return row;
-        };
-
-        const auto appendBorders = [&](Page &page, int row, qreal edge, bool top) {
-            for (int col = 0; col < table.columns();) {
-                const auto cell = table.cellAt(row, col);
-                col += cell.columnSpan();
-                const auto format = cell.format().toTableCellFormat();
-                auto pen = CellBorders::pen(format, top ? 0 : 2);
-                if (pen.style() == Qt::NoPen)
-                    continue;
-                pen.setWidthF(m_geometry.documentLength(pen.widthF()));
-                pen.setCapStyle(Qt::FlatCap);
-                const auto block = cell.firstCursorPosition().block();
-                const auto bounds = layout->blockBoundingRect(block);
-                const auto leftPadding = format.hasProperty(QTextFormat::TableCellLeftPadding)
-                    ? format.leftPadding() : tableFormat.cellPadding();
-                const auto rightPadding = format.hasProperty(QTextFormat::TableCellRightPadding)
-                    ? format.rightPadding() : tableFormat.cellPadding();
-                const auto left = bounds.left() - block.layout()->position().x()
-                    - m_geometry.documentLength(leftPadding + format.leftBorder());
-                const auto right = bounds.right() + block.blockFormat().rightMargin()
-                    + m_geometry.documentLength(rightPadding + format.rightBorder() / 2);
-                const auto append = [&](qreal inset) {
-                    const auto y = top ? edge + inset : edge - inset;
-                    page.tablePageBorders.append({QLineF(left, y, right, y), pen});
-                };
-                const qreal width = pen.widthF();
-                const auto style = top ? format.topBorderStyle() : format.bottomBorderStyle();
-                if (style == QTextFrameFormat::BorderStyle_Double && width >= 3) {
-                    pen.setWidthF(width / 3);
-                    append(width * 5 / 6);
-                    append(width / 6);
-                } else {
-                    append(width / 2);
-                }
-            }
         };
 
         int row = -1;
@@ -363,11 +395,13 @@ void DocumentLayout::placeTablePageBorders(const LayoutGroup &group, const QText
 
             // Qt omits the outgoing border and can draw the incoming border
             // above the body. Paint both cut edges inward from the page body.
-            appendBorders(page, row, pageIndex * height + qFloor(bottom), false);
+            appendPageBorders(page.tablePageBorders, table, row, pageIndex * height + qFloor(bottom),
+                              false, tableFormat, layout, m_geometry);
             nextPage.hasTableContinuation = true;
             const qreal top = nextPage.body.top() + m_geometry.documentLength(tableFormat.topMargin());
             const int firstRow = tableFormat.headerRowCount() > 0 ? 0 : lastRowBefore(row, nextOrigin + top + 1);
-            appendBorders(nextPage, firstRow, nextOrigin + qCeil(top), true);
+            appendPageBorders(nextPage.tablePageBorders, table, firstRow, nextOrigin + qCeil(top),
+                              true, tableFormat, layout, m_geometry);
         }
     };
     const auto visit = [&](const auto &self, QTextFrame *frame) -> void {
@@ -378,4 +412,57 @@ void DocumentLayout::placeTablePageBorders(const LayoutGroup &group, const QText
         }
     };
     visit(visit, document.rootFrame());
+}
+
+DocumentLayout::TablePageDecoration DocumentLayout::tablePageDecoration(const Page &page, const LayoutGroup &group) const
+{
+    if (group.indexedTablePages.isEmpty())
+        return {page.tablePageBorders, page.hasTableContinuation};
+    if (const auto cached = group.tableDecorations.constFind(page.localPage); cached != group.tableDecorations.cend())
+        return cached.value();
+
+    TablePageDecoration decoration{page.tablePageBorders, page.hasTableContinuation};
+    const qreal height = page.paper.height();
+    const int local = page.localPage;
+    const qreal origin = local * height;
+    auto *layout = group.layout->documentLayout();
+    for (const auto &[table, bottom, first, last] : group.indexedTablePages) {
+        if (local < first || local > last)
+            continue;
+        const auto format = table->format();
+        const auto rowBefore = [&](qreal y) {
+            int low = 0;
+            int high = table->rows();
+            while (low < high) {
+                const int middle = low + (high - low) / 2;
+                if (tableRowTop(*table, middle, format, layout, m_geometry) < y)
+                    low = middle + 1;
+                else
+                    high = middle;
+            }
+            return low - 1;
+        };
+        const qreal bottomMargin = m_geometry.documentLength(format.bottomMargin());
+        if (local > first && bottom > origin + page.body.top()) {
+            const auto &previous = m_pages.at(group.firstPage + local - 1);
+            const int previousRow = rowBefore(origin - height + previous.body.bottom() - bottomMargin);
+            if (previousRow >= 0) {
+                const qreal top = page.body.top() + m_geometry.documentLength(format.topMargin());
+                const int row = format.headerRowCount() > 0 ? 0 : qMax(previousRow, rowBefore(origin + top + 1));
+                appendPageBorders(decoration.borders, *table, row, origin + qCeil(top), true, format, layout, m_geometry);
+                decoration.continuation = true;
+            }
+        }
+        if (local < last) {
+            const auto &next = m_pages.at(group.firstPage + local + 1);
+            const qreal edge = page.body.bottom() - bottomMargin;
+            if (bottom > origin + height + next.body.top()) {
+                const int row = rowBefore(origin + edge);
+                if (row >= 0)
+                    appendPageBorders(decoration.borders, *table, row, origin + qFloor(edge), false, format, layout, m_geometry);
+            }
+        }
+    }
+    group.tableDecorations.insert(local, decoration);
+    return decoration;
 }

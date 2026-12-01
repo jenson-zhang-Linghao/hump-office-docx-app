@@ -28,6 +28,11 @@ public:
     QTextTable *appendPreview(QTextCursor &cursor, const Table &preview, qreal width, qreal pageBodyHeight);
     QTextTable *appendEditable(QTextCursor &cursor, const QTextTable &source, qreal width, qreal em,
                                const CellWriter &writeCell) const;
+    static std::unique_ptr<QTextDocument> copyEditableCell(const QTextTableCell &cell,
+                                                          const QTextDocument &document, qreal textWidth);
+    static std::unique_ptr<QTextDocument> createCellDocument(const QTextDocument &parent, qreal textWidth);
+    void updateEditableCellHeight(QTextTableCell target, const QTextTableCell &source,
+                                  qreal textWidth, qreal tablePadding) const;
     qreal cellContentWidth(const QTextTable &table, const QTextTableCell &cell) const;
     static QTextCharFormat fitCellGlyphs(QTextCharFormat format, const QString &text, qreal width,
                                          const QFont &defaultFont, const QPaintDevice &device);

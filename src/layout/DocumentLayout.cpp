@@ -132,22 +132,47 @@ void DocumentLayout::shiftSourcePositions(qsizetype index, int paragraph, int sh
 
 void DocumentLayout::ensurePages(bool commitParagraph) const
 {
-    if (!m_pagesDirty && !(commitParagraph && m_pageParagraph))
+    if (!m_pagesDirty && !(commitParagraph && (m_pageParagraph || m_pageCell)))
         return;
     m_pagesDirty = false;
     m_preeditDirty = m_preedit.has_value();
     m_preeditParagraph.reset();
     m_preeditPreview.reset();
     std::optional<ProjectionUpdate> update;
+    bool changedCellHeight = false;
     qsizetype groupIndex = 0;
-    if (!commitParagraph && !m_rebuildProjection && m_cellHighlights.isEmpty() && !m_groups.empty() && m_textChange) {
+    if (!m_rebuildProjection && m_cellHighlights.isEmpty() && !m_groups.empty() && m_textChange) {
         const auto index = &groupAtPosition(m_textChange->position) - m_groups.data();
-        if (updatePageParagraph(index)) {
+        if (!commitParagraph && !m_pageCell && updatePageParagraph(index)) {
             m_textChange.reset();
             return;
         }
+        if (!commitParagraph || m_pageCell) {
+            switch (updatePageCell(index)) {
+            case CellUpdate::SameGeometry:
+                m_textChange.reset();
+                if (!commitParagraph)
+                    return;
+                break;
+            case CellUpdate::Reflow:
+                m_textChange.reset();
+                commitPageCell(true);
+                changedCellHeight = true;
+                break;
+            case CellUpdate::None:
+                break;
+            }
+        }
     }
-    const bool changedBreak = m_listLabels.isEmpty() && !m_rebuildProjection && !m_groups.empty() && m_cellHighlights.isEmpty()
+    if (m_pageCell) {
+        if (m_rebuildProjection)
+            m_pageCell.reset();
+        else
+            commitPageCell();
+        if (!m_rebuildProjection && !m_textChange)
+            return;
+    }
+    const bool changedBreak = !m_rebuildProjection && !m_groups.empty() && m_cellHighlights.isEmpty()
         && m_textChange && updateProjectedParagraphBreak(&groupAtPosition(m_textChange->position) - m_groups.data());
     if (!changedBreak && m_pageParagraph)
         commitPageParagraph();
@@ -164,7 +189,7 @@ void DocumentLayout::ensurePages(bool commitParagraph) const
         return;
     }
     std::vector<LayoutGroup> previousGroups;
-    if (changedBreak || update)
+    if (changedBreak || changedCellHeight || update)
         previousGroups = std::move(m_groups);
     m_cellHighlights.clear();
     m_highlightedCells.clear();
@@ -175,7 +200,8 @@ void DocumentLayout::ensurePages(bool commitParagraph) const
     if (m_sections.isEmpty())
         return;
 
-    rebuildListLabels();
+    if (!changedBreak)
+        rebuildListLabels();
     struct SectionBoundary { int position; int section; };
     QList<SectionBoundary> boundaries{{0, 0}};
     int section = 0;
@@ -225,8 +251,7 @@ void DocumentLayout::ensurePages(bool commitParagraph) const
             geometry.margins.setBottom(qMax(geometry.margins.bottom(), margins.bottom()));
         }
         auto *cached = size_t(i) < previousGroups.size() ? &previousGroups.at(i) : nullptr;
-        if (cached && cached->start == startPosition && cached->end == endPosition && cached->layout
-            && !cached->hasWrappingPictures) {
+        if (cached && cached->start == startPosition && cached->end == endPosition && cached->layout) {
             group = std::move(*cached);
             group.firstPage = int(m_pages.size());
         } else if (m_showEditingMarks || !m_body.isLayoutEnabled() || m_geometry.needsConversion() || requiresProjection || !m_listLabels.isEmpty()
@@ -269,8 +294,7 @@ void DocumentLayout::ensurePages(bool commitParagraph) const
         }
         placeTableHandles(group, document, count, height);
         placeTableDiagonals(group, document, count, height);
-        if (count > 1)
-            placeTablePageBorders(group, document, count, height);
+        placeTablePageBorders(group, document, height);
         if (m_tableGridlines)
             placeTableGridlines(group, document, count, height);
         m_groups.push_back(std::move(group));

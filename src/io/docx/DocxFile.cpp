@@ -253,6 +253,7 @@ struct DocxFile::Data
     QList<TableSource> editableTables;
     SourceIndex bodySources;
     QHash<QString, int> bookmarks;
+    QSet<QString> crossParagraphBookmarks;
     std::array<QMap<int, QString>, 2> notes;
     std::array<QSet<int>, 2> addedNotes;
     QList<CitationSource> citations;
@@ -513,7 +514,8 @@ void DocxFile::Data::readModel()
 {
     const auto body = child(document.documentElement(), u"body");
     std::array<QHash<int, int>, 2> noteNumbers;
-    visitElements(body, [this, &noteNumbers](const QDomElement &node) {
+    QHash<QString, QDomNode> bookmarkStarts;
+    visitElements(body, [&](const QDomElement &node) {
         if (isTrackChangeElement(node)) {
             const auto id = attr(node, u"id").toLongLong();
             if (id < std::numeric_limits<qint64>::max())
@@ -521,6 +523,17 @@ void DocxFile::Data::readModel()
         }
         const auto tag = node.tagName();
         const auto name = localName(tag);
+        if ((name == u"bookmarkStart" || name == u"bookmarkEnd") && isWord(node, name)) {
+            const auto paragraph = node.parentNode();
+            const auto id = attr(node, u"id");
+            if (!id.isEmpty() && paragraph.parentNode() == body && isWord(paragraph.toElement(), u"p")) {
+                if (name == u"bookmarkStart") {
+                    bookmarkStarts.insert(id, paragraph);
+                } else if (const auto start = bookmarkStarts.take(id); !start.isNull() && start != paragraph) {
+                    crossParagraphBookmarks.insert(id);
+                }
+            }
+        }
         if ((name == u"footnoteReference" || name == u"endnoteReference") && isWord(node, name)) {
             auto &numbers = noteNumbers[name == u"footnoteReference" ? 0 : 1];
             const int id = integer(node, u"id", -1);
@@ -665,9 +678,12 @@ void DocxFile::Data::readModel()
         paragraph.endsSection = isParagraph && !section.isNull();
         if (paragraph.endsSection)
             addSection(section);
-        const bool pageBreak = isParagraph && containsPageBreak(item);
-        if (pageBreak)
-            paragraph.format.setPageBreakPolicy(paragraph.format.pageBreakPolicy() | QTextFormat::PageBreak_AlwaysAfter);
+        const auto pageBreak = isParagraph ? readParagraphPageBreak(item) : ParagraphPageBreak{};
+        const bool leadingPageBreak = !pageBreak.leading.isNull();
+        if (pageBreak.present) {
+            const auto flag = leadingPageBreak ? QTextFormat::PageBreak_AlwaysBefore : QTextFormat::PageBreak_AlwaysAfter;
+            paragraph.format.setPageBreakPolicy(paragraph.format.pageBreakPolicy() | flag);
+        }
         const bool startsReference = isParagraph && !generatedSection
             && bool(generatedSection = referenceSection(item, styleReader));
         const bool endsReference = generatedSection && generatedSection->last == item;
@@ -678,7 +694,8 @@ void DocxFile::Data::readModel()
             if (endsReference)
                 paragraph.format.setProperty(Reference::GroupEnd, true);
         }
-        const bool simple = isParagraph && (generatedSection || simpleParagraph(item, styleReader));
+        const bool simple = isParagraph
+            && (generatedSection || simpleParagraph(item, styleReader, pageBreak.leading, crossParagraphBookmarks));
         if (endsReference)
             generatedSection.reset();
         if (simple) {
@@ -696,15 +713,17 @@ void DocxFile::Data::readModel()
                     break;
                 }
             }
-            paragraph.runs = readEditableRuns(item, styleReader, paragraph.textFormat, runs);
+            blocks[paragraph.sourceIndex].leadingPageBreak = leadingPageBreak;
+            paragraph.runs = readEditableRuns(item, styleReader, paragraph.textFormat, runs, pageBreak.leading);
         } else {
-            auto display = isParagraph ? readDisplayRuns(item, styleReader, paragraph.textFormat) : QList<Run>{};
+            auto display = isParagraph ? readDisplayRuns(item, styleReader, paragraph.textFormat, pageBreak.leading)
+                                       : QList<Run>{};
             if (std::ranges::any_of(display, [](const Run &run) { return bool(run.picture); })) {
                 paragraph.runs = std::move(display);
             } else {
                 QString preview;
                 previewText(item, preview);
-                if (!(pageBreak && preview.isEmpty())) {
+                if (!(pageBreak.present && preview.isEmpty())) {
                     const auto kind = isTable ? u"表格"_s : paragraph.endsSection ? u"分节"_s : u"复杂内容"_s;
                     auto format = paragraph.textFormat;
                     format.setForeground(QColor(u"#566987"_s));
@@ -1344,6 +1363,27 @@ bool DocxFile::save(const QString &path, const QTextDocument &document, QString 
     if (data.hasSignatures) {
         error = u"此文档含数字签名。修改后保存会使签名失效。"_s;
         return false;
+    }
+    if (!data.crossParagraphBookmarks.isEmpty()) {
+        // Deleting a paragraph can remove one end of a bookmark spanning several paragraphs.
+        QHash<QString, QDomElement> starts;
+        QList<QDomElement> orphanedEnds;
+        visitElements(body, [&](const QDomElement &node) {
+            const auto name = localName(node.tagName());
+            if ((name != u"bookmarkStart" && name != u"bookmarkEnd") || !isWord(node, name))
+                return;
+            const auto id = attr(node, u"id");
+            if (!data.crossParagraphBookmarks.contains(id))
+                return;
+            if (name == u"bookmarkStart")
+                starts.insert(id, node);
+            else if (!starts.remove(id))
+                orphanedEnds.append(node);
+        });
+        for (const auto &node : starts)
+            node.parentNode().removeChild(node);
+        for (const auto &node : orphanedEnds)
+            node.parentNode().removeChild(node);
     }
     if (!data.newBandReferences.isEmpty()) {
         QList<QDomElement> sections;
