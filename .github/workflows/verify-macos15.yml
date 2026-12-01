@@ -1,0 +1,53 @@
+name: Build and verify macOS 15 package
+
+on:
+  push:
+    branches: [codex/macos15-package]
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Get the verified official Qt SDK and sources
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          sw_vers -productVersion | grep -E '^15\.'
+          release_dir="$RUNNER_TEMP/hump-release"
+          mkdir -p "$release_dir/qt"
+          cd "$release_dir"
+          curl -fsSL --retry 3 --connect-timeout 15 --max-time 180 'https://download.qt.io/online/qtsdkrepository/mac_x64/desktop/qt6_6121/qt6_6121/qt.qt6.6121.clang_64/6.12.1-0-202611180803qtbase-MacOS-MacOS_26-Clang-MacOS-MacOS_26-X86_64-ARM64.7z' -o qtbase.7z
+          curl -fsSL --retry 3 --connect-timeout 15 --max-time 180 'https://download.qt.io/official_releases/qt/6.12/6.12.1/submodules/qtbase-everywhere-src-6.12.1.tar.xz' -o qtbase-everywhere-src-6.12.1.tar.xz
+          printf '%s\n' 'e62976c77ce878b1aa04eac204a5e77eafe08cba7aae7fbf545f00b7df12978c  qtbase.7z' 'cd837bb9fd631e20439a04eaa0c2f252f19ad92fdf5adf10229d0fbc2fab2d53  qtbase-everywhere-src-6.12.1.tar.xz' | shasum -a 256 -c
+          tar -xf qtbase.7z -C qt
+      - name: Build and run Qt regression tests
+        run: |
+          set -euo pipefail
+          release_dir="$RUNNER_TEMP/hump-release"
+          cmake -S . -B "$release_dir/build" -DCMAKE_PREFIX_PATH="$release_dir/qt" -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_DISABLE_FIND_PACKAGE_LibArchive=ON -DBUILD_TESTING=ON
+          cmake --build "$release_dir/build" --parallel 3
+          ctest --test-dir "$release_dir/build" --output-on-failure
+      - name: Create DMG and launch the installed app on macOS 15
+        run: |
+          set -euo pipefail
+          release_dir="$RUNNER_TEMP/hump-release"
+          curl -fsSL --retry 3 --max-time 30 https://jenson-zhang-linghao.github.io/hump-office-docx/demo-preview.docx -o "$release_dir/demo.docx"
+          bash .github/mac-release/package-macos15.sh "$PWD" "$release_dir" "$release_dir/build"
+          mkdir -p "$release_dir/mounted" "$release_dir/installed"
+          hdiutil attach -quiet -readonly -nobrowse -mountpoint "$release_dir/mounted" "$release_dir/assets/HumpWord-0.1.0-macOS15-arm64.dmg"
+          trap 'hdiutil detach -quiet "$release_dir/mounted"' EXIT
+          ditto "$release_dir/mounted/HumpWord.app" "$release_dir/installed/HumpWord.app"
+          python3 .github/mac-release/verify-macos15.py "$release_dir/installed/HumpWord.app" "$release_dir/demo.docx"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: HumpWord-macOS15-arm64
+          path: ${{ runner.temp }}/hump-release/assets/
+          compression-level: 0
+          if-no-files-found: error
