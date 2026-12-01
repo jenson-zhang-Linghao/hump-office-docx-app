@@ -281,6 +281,16 @@ MainWindow::MainWindow() : m_editor(new PagedEditor(this)), m_file(std::make_uni
     view->addAction(u"放大"_s, QKeySequence::ZoomIn, this, [this] { m_editor->setZoom(m_editor->zoom() + 10); });
     view->addAction(u"缩小"_s, QKeySequence::ZoomOut, this, [this] { m_editor->setZoom(m_editor->zoom() - 10); });
 
+#ifdef Q_OS_WIN
+    // Keep menu shortcuts available when the ribbon is the only visible toolbar.
+    auto *windowMenuBar = menuBar();
+    for (auto *action : windowMenuBar->findChildren<QAction *>()) {
+        if (!action->shortcuts().isEmpty())
+            addAction(action);
+    }
+    windowMenuBar->hide();
+#endif
+
     auto *central = new QWidget(this);
     auto *workspace = new QVBoxLayout(central);
     workspace->setContentsMargins(0, 0, 0, 0);
@@ -388,7 +398,7 @@ MainWindow::MainWindow() : m_editor(new PagedEditor(this)), m_file(std::make_uni
         .header = header, .footer = footer, .pageNumber = pageNumber,
         .insertPicture = m_insertPicture, .insertShape = m_insertShape, .insertTextBox = m_insertTextBox,
         .headings = headings, .focusView = m_focusView, .ruler = ruler, .pageGrid = grid, .navigation = navigation,
-        .zoom = zoomDialog, .actualSize = actualSize, .fitPage = fitPage, .fitWidth = fitWidth,
+        .pageGuides = pageGuides, .zoom = zoomDialog, .actualSize = actualSize, .fitPage = fitPage, .fitWidth = fitWidth,
         .pictureSize = pictureSize, .picture = PictureMenus::create(*this, *m_editor), .editor = m_editor,
         .shape = ShapeMenus::create(*this, *m_editor),
     }, m_fonts, m_size, central);

@@ -5629,13 +5629,30 @@ void WordRegressionTests::dragsRulerAndTogglesViewGrid()
     auto *tabs = window.findChild<QTabBar *>(u"ribbonTabs"_s);
     auto *rulerCheck = window.findChild<QCheckBox *>(u"viewRulerCheckBox"_s);
     auto *gridCheck = window.findChild<QCheckBox *>(u"viewGridCheckBox"_s);
+    auto *pageGuides = window.findChild<QCheckBox *>(u"viewPageGuidesCheckBox"_s);
     auto *horizontal = window.findChild<QWidget *>(u"horizontalDocumentRuler"_s);
     auto *vertical = window.findChild<QWidget *>(u"verticalDocumentRuler"_s);
-    QVERIFY(editor && tabs && rulerCheck && gridCheck && horizontal && vertical);
+    QVERIFY(editor && tabs && rulerCheck && gridCheck && pageGuides && horizontal && vertical);
+#ifdef Q_OS_WIN
+    QVERIFY(window.menuBar()->isHidden());
+    QVERIFY(tabs->isVisible());
+    window.activateWindow();
+    editor->setFocus();
+    QTRY_VERIFY(window.isActiveWindow());
+    editor->setZoom(125);
+    QTest::keyClick(editor, Qt::Key_0, Qt::ControlModifier);
+    QCOMPARE(editor->zoom(), 100);
+#endif
     editor->setZoom(100);
     QTest::keyClicks(editor, "Paragraph");
     editor->document().setModified(false);
     tabs->setCurrentIndex(4);
+    QVERIFY(pageGuides->isVisible());
+    QVERIFY(pageGuides->isChecked());
+    QTest::mouseClick(pageGuides, Qt::LeftButton);
+    QVERIFY(!pageGuides->isChecked());
+    QTest::mouseClick(pageGuides, Qt::LeftButton);
+    QVERIFY(pageGuides->isChecked());
     QTest::mouseClick(rulerCheck, Qt::LeftButton);
     QVERIFY(horizontal->isVisible() && vertical->isVisible());
     const auto view = editor->viewPage(1);

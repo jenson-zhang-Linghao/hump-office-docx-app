@@ -69,6 +69,7 @@ public:
         QAction *ruler;
         QAction *pageGrid;
         QAction *navigation;
+        QAction *pageGuides;
         QAction *zoom;
         QAction *actualSize;
         QAction *fitPage;

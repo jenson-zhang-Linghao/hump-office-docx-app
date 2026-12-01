@@ -392,8 +392,8 @@ void viewPage(QHBoxLayout *layout, const Ribbon::Actions &a)
     auto *view = group(layout, u"视图"_s);
     command(view, a.headings, u"wordCount", Button::Large);
     command(view, a.focusView, u"selectionPane", Button::Large);
-    auto *display = stack(group(layout, u"显示"_s));
-    for (auto *action : {a.ruler, a.pageGrid, a.navigation}) {
+    auto *display = group(layout, u"显示"_s);
+    const auto addDisplayOption = [](QVBoxLayout *column, QAction *action) {
         auto *check = new QCheckBox(action->text());
         check->setObjectName(action->objectName() + u"CheckBox");
         const auto sync = [action, check] {
@@ -404,8 +404,14 @@ void viewPage(QHBoxLayout *layout, const Ribbon::Actions &a)
         QObject::connect(check, &QCheckBox::clicked, action, &QAction::trigger);
         QObject::connect(action, &QAction::changed, check, sync);
         sync();
-        display->addWidget(check);
-    }
+        column->addWidget(check);
+    };
+    auto *displayOptions = stack(display);
+    for (auto *action : {a.ruler, a.pageGrid, a.navigation})
+        addDisplayOption(displayOptions, action);
+    auto *guides = stack(display);
+    addDisplayOption(guides, a.pageGuides);
+    guides->addStretch();
     auto *zoom = group(layout, u"缩放"_s);
     command(zoom, a.zoom, u"find", Button::Large);
     command(zoom, a.actualSize, u"pageNumber", Button::Large);
