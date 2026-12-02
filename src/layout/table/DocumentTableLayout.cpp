@@ -8,6 +8,115 @@
 #include <algorithm>
 #include <limits>
 
+QPointF DocumentLayout::PlacedTable::origin() const
+{
+    return rect.topLeft() - preview->frame.topLeft();
+}
+
+std::shared_ptr<const DocumentLayout::FloatingTablePreview> DocumentLayout::createFloatingTable(
+    const Table &source, const QTextDocument &parent, QSizeF available) const
+{
+    auto preview = std::make_shared<FloatingTablePreview>();
+    preview->content.layout = TableLayout::createCellDocument(parent, available.width());
+    auto *document = preview->content.layout.get();
+    auto table = source;
+    table.format.setAlignment(Qt::AlignLeft);
+    table.indent = {};
+    QTextCursor cursor(document);
+    TableLayout layout(m_geometry);
+    auto *frame = layout.appendPreview(cursor, table, available.width(), available.height());
+    document->setLayoutEnabled(true);
+    const auto bounds = document->documentLayout()->frameBoundingRect(frame);
+    if (bounds.isEmpty() || bounds.height() > available.height())
+        return {};
+    const auto &cells = source.rows.first().cells;
+    preview->leadingCellMargin = cells.isEmpty() ? 0 : cells.first().format.leftPadding();
+    preview->frame = bounds;
+    preview->placement = *source.placement;
+    return preview;
+}
+
+std::shared_ptr<const DocumentLayout::FloatingTablePreview> DocumentLayout::createFloatingTable(
+    const QTextTable &source, const QTextDocument &parent, QSizeF available, qreal em) const
+{
+    const auto position = source.format().property(TableFloatingPlacement);
+    if (!position.isValid())
+        return {};
+    auto preview = std::make_shared<FloatingTablePreview>();
+    auto &content = preview->content;
+    content.availableSize = available;
+    // Relative positions stay valid when text earlier in the body moves the table.
+    content.end = source.lastPosition() + 1 - source.firstPosition();
+    content.layout = TableLayout::createCellDocument(parent, available.width());
+    QTextCursor cursor(content.layout.get());
+    auto *table = appendLayoutTable(cursor, source, content, available.width(), em, source.firstPosition());
+    content.layout->setLayoutEnabled(true);
+    auto *layout = content.layout->documentLayout();
+    preview->frame = layout->frameBoundingRect(table);
+    if (preview->frame.isEmpty() || preview->frame.height() > available.height())
+        return {};
+    const auto firstCell = table->cellAt(0, 0).format().toTableCellFormat();
+    // For a detached editable table, Qt reports the left edge at the
+    // first cell's text inset. Align and hit-test against the painted outline.
+    preview->frame.translate(-m_geometry.documentLength(table->format().leftMargin()
+        + firstCell.leftPadding() + firstCell.leftBorder() / 2), 0);
+    preview->placement = position.value<Table::Placement>();
+    const auto leading = source.cellAt(0, 0).format().toTableCellFormat();
+    preview->leadingCellMargin = leading.hasProperty(QTextFormat::TableCellLeftPadding)
+        ? leading.leftPadding() : source.format().cellPadding();
+    return preview;
+}
+
+QRectF DocumentLayout::floatingTableRect(const FloatingTablePreview &preview, const QRectF &paper,
+                                        const QRectF &body, qreal anchor, bool insideLeft)
+{
+    const QRectF paragraph(body.left(), anchor, body.width(), 0);
+    const AnchorLayout::ReferenceGeometry geometry{paper, body, body, paragraph, paragraph, paragraph.left(), insideLeft};
+    auto horizontal = preview.placement.horizontal;
+    if (horizontal.alignment == AnchorAlignment::Offset)
+        horizontal.offset -= preview.leadingCellMargin;
+    auto rect = AnchorLayout::place(preview.frame.size(), horizontal, preview.placement.vertical, geometry);
+    rect.moveLeft(qBound(paper.left(), rect.left(), qMax(paper.left(), paper.right() - rect.width())));
+    rect.moveTop(qBound(paper.top(), rect.top(), qMax(paper.top(), paper.bottom() - rect.height())));
+    return rect;
+}
+
+void DocumentLayout::placeFloatingTables(const LayoutGroup &group, const QTextDocument &document) const
+{
+    const auto height = document.pageSize().height();
+    for (const auto &mapping : group.paragraphs) {
+        if (!mapping.floatingTable)
+            continue;
+        const auto next = mapping.projectedBlock.next();
+        const qreal anchor = document.documentLayout()->blockBoundingRect(next.isValid() ? next : mapping.projectedBlock).top();
+        const int index = qBound(0, qFloor(anchor / height), group.pageCount - 1);
+        auto &page = m_pages[group.firstPage + index];
+        const QRectF paper(QPointF(), page.paper);
+        const auto rect = floatingTableRect(*mapping.floatingTable, paper, page.body, anchor - index * height,
+                                            (group.firstPage + index) % 2 == 0);
+        page.floatingTables.append({mapping.floatingTable, rect, mapping.source, group.firstPage + index});
+        if (mapping.floatingTable->editable())
+            appendTableHandle(page, mapping.source, rect.topLeft());
+    }
+}
+
+const DocumentLayout::PlacedTable *DocumentLayout::floatingTableAt(int position) const
+{
+    const auto &group = groupAtPosition(position);
+    if (!group.hasFloatingTables)
+        return nullptr;
+    const auto *mapping = group.mappingAt(position);
+    if (!mapping || !mapping->floatingTable || position >= mapping->source + mapping->length)
+        return nullptr;
+    const auto &document = group.document(m_body);
+    const auto next = mapping->projectedBlock.next();
+    const qreal y = document.documentLayout()->blockBoundingRect(next.isValid() ? next : mapping->projectedBlock).top();
+    const int localPage = qBound(0, qFloor(y / document.pageSize().height()), group.pageCount - 1);
+    const auto &tables = m_pages.at(group.firstPage + localPage).floatingTables;
+    const auto it = std::ranges::find(tables, mapping->source, &PlacedTable::position);
+    return it == tables.cend() ? nullptr : &*it;
+}
+
 qreal DocumentLayout::cellContentWidth(int position) const
 {
     ensurePages();
@@ -15,10 +124,11 @@ qreal DocumentLayout::cellContentWidth(int position) const
         return 0;
     if (const auto *cell = pageCellAt(position))
         return cell->bounds.width();
-    const auto &group = groupAtPosition(position);
+    const auto *floating = floatingTableAt(position);
+    const auto &group = floating ? floating->preview->content : groupAtPosition(position);
     QTextCursor cursor(&group.document(m_body));
     const auto *paragraph = pageParagraphAt(position);
-    cursor.setPosition(paragraph ? paragraph->oldProjectedStart : group.project(position));
+    cursor.setPosition(paragraph ? paragraph->oldProjectedStart : group.project(floating ? position - floating->position : position));
     const auto *table = cursor.currentTable();
     if (!table)
         return 0;
@@ -49,11 +159,14 @@ void DocumentLayout::showCellSelection(const QList<CellHighlight> &ranges, const
     m_cellHighlights.clear();
     m_highlightedCells = ranges;
     for (const auto &[tablePosition, cells] : ranges) {
-        const auto &group = groupAtPosition(tablePosition);
+        const auto *floating = floatingTableAt(tablePosition);
+        if (floating && !floating->preview->editable())
+            continue;
+        const auto &group = floating ? floating->preview->content : groupAtPosition(tablePosition);
         if (!group.layout)
             continue;
         QTextCursor edit(group.layout.get());
-        edit.setPosition(group.project(tablePosition));
+        edit.setPosition(group.project(floating ? tablePosition - floating->position : tablePosition));
         const auto *table = edit.currentTable();
         if (!table)
             continue;
@@ -89,20 +202,25 @@ void DocumentLayout::placeTableHandles(LayoutGroup &group, const QTextDocument &
         entry->resizeGrid.reset();
         const int localPage = qBound(0, qFloor(bounds.top() / pageHeight), pageCount - 1);
         auto &page = m_pages[group.firstPage + localPage];
-        constexpr qreal size = 14;
-        const QPointF origin(qMax(0.0, bounds.left() + page.horizontalShift - size - 2),
-                            qMax(0.0, bounds.top() - localPage * pageHeight - size - 2));
-        QRectF handle(origin, QSizeF(size, size));
-        for (;;) {
-            const auto overlap = std::find_if(page.tableHandles.cbegin(), page.tableHandles.cend(),
-                [&](const TableHandle &other) { return handle.intersects(other.rect); });
-            if (overlap == page.tableHandles.cend())
-                break;
-            handle.moveTop(overlap->rect.bottom() + 2);
-        }
-        if (handle.bottom() <= pageHeight)
-            page.tableHandles.append({entry->position, handle});
+        appendTableHandle(page, entry->position, bounds.topLeft() + QPointF(page.horizontalShift, -localPage * pageHeight));
     }
+}
+
+void DocumentLayout::appendTableHandle(Page &page, int position, QPointF topLeft)
+{
+    constexpr qreal size = 14;
+    const QPointF origin(qMax(0.0, topLeft.x() - size - 2), qMax(0.0, topLeft.y() - size - 2));
+    QRectF handle(origin, QSizeF(size, size));
+    for (;;) {
+        const auto overlap = std::ranges::find_if(page.tableHandles, [&](const TableHandle &other) {
+            return handle.intersects(other.rect);
+        });
+        if (overlap == page.tableHandles.cend())
+            break;
+        handle.moveTop(overlap->rect.bottom() + 2);
+    }
+    if (handle.bottom() <= page.paper.height())
+        page.tableHandles.append({position, handle});
 }
 
 void DocumentLayout::placeTableDiagonals(const LayoutGroup &group, const QTextDocument &document,
@@ -153,8 +271,9 @@ const DocumentLayout::LayoutGroup::EditableTable *DocumentLayout::projectedTable
     ensurePages();
     if (m_groups.empty())
         return nullptr;
-    const auto &tables = groupAtPosition(position).editableTables;
-    const auto found = std::ranges::find(tables, position, &LayoutGroup::EditableTable::position);
+    const auto *floating = floatingTableAt(position);
+    const auto &tables = (floating ? floating->preview->content : groupAtPosition(position)).editableTables;
+    const auto found = std::ranges::find(tables, floating ? position - floating->position : position, &LayoutGroup::EditableTable::position);
     return found == tables.cend() ? nullptr : &*found;
 }
 

@@ -16,7 +16,8 @@ struct Insertion
 };
 
 QList<Insertion> reflow(const QTextBlock &block, const QRectF &origin, const QRectF &body, qreal pageHeight,
-                        const QList<PlacedPicture> &pictures, const QPaintDevice &device);
+                        const QList<PlacedPicture> &pictures, const QList<AnchorLayout::WrapBox> &boxes,
+                        const QPaintDevice &device);
 void insert(QTextCursor &cursor, const Insertion &insertion);
 
 }

@@ -123,7 +123,7 @@ bool PagedEditor::compressPicture()
 {
     finishComposition();
     const auto picture = selectedPicture();
-    if (!isRasterPicture(picture) || !canCut())
+    if (!isRasterPicture(picture) || picture->image.hasOnlyPlaceholder() || !canCut())
         return false;
     const auto full = uncroppedSize(*picture) * (150.0 / 96);
     const auto source = picture->image.size();
@@ -144,7 +144,7 @@ bool PagedEditor::removePictureBackground()
 {
     finishComposition();
     const auto picture = selectedPicture();
-    if (!isRasterPicture(picture) || !canCut())
+    if (!isRasterPicture(picture) || picture->image.hasOnlyPlaceholder() || !canCut())
         return false;
     auto image = picture->image.pixels();
     if (image.isNull())

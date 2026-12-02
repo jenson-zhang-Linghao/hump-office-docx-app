@@ -50,6 +50,7 @@
 namespace {
 using namespace Qt::StringLiterals;
 const QString DocxFilter = u"Word 文档 (*.docx)"_s;
+const QString OpenWordFilter = u"Word 文档 (*.docx *.doc);;Word 97–2003 文档 (*.doc);;Word 文档 (*.docx)"_s;
 constexpr qreal FontSizes[] = {8, 9, 10, 10.5, 11, 12, 14, 16, 18, 20, 22, 24, 26, 28, 32, 36, 48, 60, 72};
 constexpr qreal PixelsPerPoint = 96.0 / 72.0;
 
@@ -540,6 +541,7 @@ void MainWindow::newDocument()
     ++m_openRequest;
     statusBar()->clearMessage();
     m_path.clear();
+    m_importNeedsSaveAs = false;
     m_file = std::make_unique<DocxFile>();
     m_editor->load(*m_file);
     m_editor->setFocus();
@@ -548,7 +550,7 @@ void MainWindow::newDocument()
 void MainWindow::chooseDocument()
 {
     const auto directory = m_path.isEmpty() ? QString() : QFileInfo(m_path).absolutePath();
-    const auto path = QFileDialog::getOpenFileName(this, u"打开 Word 文档"_s, directory, DocxFilter);
+    const auto path = QFileDialog::getOpenFileName(this, u"打开 Word 文档"_s, directory, OpenWordFilter);
     if (!path.isEmpty())
         openPath(path);
 }
@@ -583,8 +585,11 @@ void MainWindow::openPath(const QString &path)
             return;
         m_file = std::move(result->file);
         m_path = absolutePath;
+        m_importNeedsSaveAs = m_file->isLegacyImport() || absolutePath.endsWith(u".doc", Qt::CaseInsensitive);
         m_editor->load(*m_file);
         m_editor->setFocus();
+        if (m_file->isLegacyImport())
+            statusBar()->showMessage(u"已导入 Word 97–2003 文档，保存时将创建 DOCX 文件。"_s, 5500);
     });
     watcher->setFuture(QtConcurrent::run([absolutePath] {
         auto result = std::make_shared<OpenDocument>();
@@ -599,11 +604,18 @@ bool MainWindow::saveDocument(bool choosePath)
 {
     m_editor->finishComposition();
     auto path = m_path;
-    if (choosePath || path.isEmpty()) {
+    if (choosePath || path.isEmpty() || m_importNeedsSaveAs) {
+        if (m_importNeedsSaveAs) {
+            const QFileInfo source(path);
+            const auto suffix = source.suffix().compare(u"docx", Qt::CaseInsensitive) == 0 ? u"（导入）.docx"_s : u".docx"_s;
+            path = source.absolutePath() + u'/' + source.completeBaseName() + suffix;
+        }
         path = QFileDialog::getSaveFileName(this, u"保存 Word 文档"_s, path.isEmpty() ? u"未命名.docx"_s : path, DocxFilter,
                                             nullptr, QFileDialog::DontConfirmOverwrite);
         if (path.isEmpty())
             return false;
+        if (path.endsWith(u".doc", Qt::CaseInsensitive))
+            path.chop(4);
         if (!path.endsWith(u".docx", Qt::CaseInsensitive))
             path += u".docx";
         if (QFileInfo::exists(path)
@@ -617,6 +629,7 @@ bool MainWindow::saveDocument(bool choosePath)
         return false;
     }
     m_path = path;
+    m_importNeedsSaveAs = false;
     m_file->markBandsSaved();
     m_file->markReviewSaved();
     m_editor->document().setModified(false);

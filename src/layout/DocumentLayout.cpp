@@ -127,6 +127,10 @@ void DocumentLayout::shiftSourcePositions(qsizetype index, int paragraph, int sh
             if (picture.position > paragraph)
                 picture.position += shift;
         }
+        for (auto &table : page.floatingTables) {
+            if (table.position > paragraph)
+                table.position += shift;
+        }
     }
 }
 
@@ -258,7 +262,8 @@ void DocumentLayout::ensurePages(bool commitParagraph) const
             || hasEditableTables || !m_tables.isEmpty()
             || firstBoundaries.size() > 2 || geometry.paper != m_body.pageSize() || geometry.margins != sourceMargins)
             createSectionLayout(geometry, group);
-        auto pictures = group.hasFloatingPictures ? placePictures(geometry, group) : QList<PlacedPicture>{};
+        auto pictures = group.hasFloatingPictures || group.hasFloatingTables
+            ? placePictures(geometry, group) : QList<PlacedPicture>{};
         const auto &document = group.document(m_body);
         const int count = qMax(1, document.pageCount());
         group.pageCount = count;
@@ -293,6 +298,8 @@ void DocumentLayout::ensurePages(bool commitParagraph) const
             page.pictures.append(std::move(picture));
         }
         placeTableHandles(group, document, count, height);
+        if (group.hasFloatingTables)
+            placeFloatingTables(group, document);
         placeTableDiagonals(group, document, count, height);
         placeTablePageBorders(group, document, height);
         if (m_tableGridlines)

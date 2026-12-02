@@ -167,7 +167,8 @@ void PagedEditor::applyFormatting(const FormatSample &sample, bool wordAtCaret, 
             auto previous = edit;
             previous.setPosition(edit.selectionStart() + 1);
             const auto original = previous.charFormat();
-            for (const int property : {RevisionMark::Property, DocumentBlock::CommentIds, Reference::Instruction,
+            for (const int property : {RevisionMark::Property, DocumentBlock::CommentIds, DocumentBlock::BookmarkBoundary,
+                                       Reference::Instruction,
                                        Reference::FieldIdentity, Reference::NoteId, Reference::NoteType}) {
                 format.clearProperty(property);
                 if (original.hasProperty(property))
@@ -251,6 +252,7 @@ void PagedEditor::copyFormatting()
     format.clearProperty(DocumentAdapter::SourceRun);
     format.clearProperty(RevisionMark::Property);
     format.clearProperty(DocumentBlock::CommentIds);
+    format.clearProperty(DocumentBlock::BookmarkBoundary);
     format.clearProperty(QTextFormat::ObjectIndex);
     const auto &first = ranges.first();
     const bool wholeParagraph = !hasTextSelection() || ranges.size() > 1

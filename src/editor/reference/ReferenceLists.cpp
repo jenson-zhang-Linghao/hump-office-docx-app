@@ -1,4 +1,5 @@
 #include "editor/PagedEditor.h"
+#include "editor/qt/DocumentAdapter.h"
 #include "editor/qt/DocumentBlock.h"
 #include "io/docx/DocxFile.h"
 #include "model/style/GalleryStyles.h"
@@ -165,7 +166,9 @@ bool PagedEditor::buildReferenceList(Reference::Group kind)
     refreshReferenceValues(false);
     m_referenceRevision = -1;
     const auto targets = referenceTargets();
-    QList<Paragraph> rows{referenceTitle(toc ? u"目录"_s : u"图表目录"_s, toc)};
+    QList<Paragraph> rows;
+    if (!toc || !existing.first.isValid() || !existing.first.blockFormat().boolProperty(Reference::ContentsEntry))
+        rows.append(referenceTitle(toc ? u"目录"_s : u"图表目录"_s, toc));
     for (const auto &target : targets) {
         if (toc ? target.level < firstLevel || target.level > lastLevel : !target.caption)
             continue;
@@ -174,10 +177,12 @@ bool PagedEditor::buildReferenceList(Reference::Group kind)
         Paragraph row;
         row.format.setLeftMargin(toc ? (target.level - firstLevel) * 16 : 0);
         row.format.setBottomMargin(2);
-        row.format.setTabPositions({QTextOption::Tab(qMax(24.0, width - row.format.leftMargin() - 4), QTextOption::RightTab)});
+        row.format.setTabPositions({QTextOption::Tab(qMax(24.0, width - 4), QTextOption::RightTab)});
         row.format.setProperty(Reference::TabLeader, true);
-        if (toc)
+        if (toc) {
             row.styleId = u"TOC%1"_s.arg(target.level);
+            row.format.setProperty(Reference::ContentsEntry, true);
+        }
         QTextCharFormat link;
         link.setAnchor(true);
         link.setAnchorHref(u'#' + bookmark);
@@ -263,7 +268,7 @@ bool PagedEditor::insertCaption(CaptionKind kind, const QString &text)
     return !cursor.isNull();
 }
 
-void PagedEditor::refreshReferenceValues(bool repaginate)
+void PagedEditor::refreshReferenceValues(bool repaginate, bool contentsOnly)
 {
     struct FieldEdit
     {
@@ -274,18 +279,29 @@ void PagedEditor::refreshReferenceValues(bool repaginate)
     };
     for (int pass = 0; pass < (repaginate ? 3 : 1); ++pass) {
         QHash<QString, ReferenceTarget> targets;
+        QHash<int, int> bookmarkSources;
         if (repaginate) {
             m_layout.invalidateProjection();
             m_referenceRevision = -1;
-            for (const auto &target : referenceTargets())
-                if (!target.bookmark.isEmpty())
-                    targets.insert(target.bookmark, target);
+            if (!contentsOnly) {
+                for (const auto &target : referenceTargets())
+                    if (!target.bookmark.isEmpty())
+                        targets.insert(target.bookmark, target);
+            }
+            for (auto block = m_document.begin(); block.isValid(); block = block.next()) {
+                const auto format = block.blockFormat();
+                if (format.hasProperty(DocumentAdapter::SourceBlock)) {
+                    const int source = format.intProperty(DocumentAdapter::SourceBlock);
+                    if (!bookmarkSources.contains(source))
+                        bookmarkSources.insert(source, block.position());
+                }
+            }
         }
         const auto &sources = m_file->citationSources();
         QMap<QString, int> sequence;
         QList<FieldEdit> changes;
         for (auto block = m_document.begin(); block.isValid(); block = block.next()) {
-            if (DocumentBlock::isProtected(block))
+            if (DocumentBlock::isProtected(block) || (contentsOnly && !block.blockFormat().boolProperty(Reference::ContentsEntry)))
                 continue;
             for (auto it = block.begin(); !it.atEnd();) {
                 const auto part = it.fragment();
@@ -305,6 +321,8 @@ void PagedEditor::refreshReferenceValues(bool repaginate)
                     ++it;
                 }
                 const auto name = Reference::fieldName(instruction);
+                if (contentsOnly && name != u"PAGEREF")
+                    continue;
                 const auto argument = Reference::fieldArgument(instruction);
                 QString value;
                 if (name == u"CITATION") {
@@ -322,15 +340,24 @@ void PagedEditor::refreshReferenceValues(bool repaginate)
                     }
                 } else if (repaginate && (name == u"REF" || name == u"PAGEREF")) {
                     const auto target = targets.constFind(argument);
-                    if (target != targets.cend())
-                        value = name == u"REF" ? target->text : m_layout.pageLabel(m_layout.locateCursor(target->block.position()).page);
+                    if (name == u"PAGEREF") {
+                        const int position = target != targets.cend() ? target->block.position()
+                            : bookmarkSources.value(m_file->bookmarkSource(argument), -1);
+                        if (position >= 0)
+                            value = m_layout.pageLabel(m_layout.locateCursor(position).page);
+                    } else if (target != targets.cend()) {
+                        value = target->text;
+                    }
                 }
                 if (!value.isEmpty() && value != cached)
                     changes.append({part.position(), end, value, format});
             }
         }
-        if (changes.isEmpty())
+        if (changes.isEmpty()) {
+            if (contentsOnly)
+                return;
             break;
+        }
         QTextCursor cursor(&m_document);
         for (auto it = changes.crbegin(); it != changes.crend(); ++it) {
             cursor.setPosition(it->first);

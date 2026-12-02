@@ -47,7 +47,8 @@ int DocumentLayout::LayoutGroup::project(int position) const
     const auto *mapping = mappingAt(position);
     if (!mapping)
         return position - start;
-    return mapping->projectedPosition() + (mapping->table ? 0 : mapping->projectedOffset(position - mapping->source));
+    return mapping->projectedPosition() + (mapping->table || mapping->floatingTable
+        ? 0 : mapping->projectedOffset(position - mapping->source));
 }
 
 int DocumentLayout::LayoutGroup::sourcePosition(int position) const
@@ -68,14 +69,15 @@ const DocumentLayout::LayoutGroup &DocumentLayout::groupAtPosition(int position)
 }
 
 Line DocumentLayout::describeLine(const LayoutGroup &group, const QTextBlock &block, const QTextLine &line,
-                                  const QPointF &blockOrigin) const
+                                  const QPointF &blockOrigin, const PlacedTable *floating) const
 {
     const auto &document = group.document(m_body);
+    const int sourceOrigin = floating ? floating->position : 0;
     const auto toSource = [&](int offset) {
-        return group.sourcePosition(block.position() + qBound(0, offset, block.length() - 1));
+        return sourceOrigin + group.sourcePosition(block.position() + qBound(0, offset, block.length() - 1));
     };
     Line result;
-    result.paragraphPosition = group.sourcePosition(block.position());
+    result.paragraphPosition = toSource(0);
     result.startPosition = toSource(line.isValid() ? line.textStart() : 0);
     result.endPosition = toSource(line.isValid() ? line.textStart() + line.textLength() : 0);
     result.indexInParagraph = line.isValid() ? line.lineNumber() : 0;
@@ -84,6 +86,12 @@ Line DocumentLayout::describeLine(const LayoutGroup &group, const QTextBlock &bl
 
     const QRectF box = line.isValid() ? line.rect().translated(blockOrigin)
                                      : QRectF(blockOrigin, QSizeF(0, 16));
+    if (floating) {
+        result.pageIndex = floating->page;
+        result.box = box.translated(floating->origin());
+        result.baseline = result.box.top() + (line.isValid() ? line.ascent() : 0);
+        return result;
+    }
     const qreal height = document.pageSize().height();
     const int localPage = qBound(0, qFloor((box.top() + 0.01) / height), group.pageCount - 1);
     result.pageIndex = group.firstPage + localPage;
@@ -98,9 +106,13 @@ QList<Line> DocumentLayout::linesForParagraph(int position) const
     if (m_groups.empty() || position < 0 || position >= m_body.characterCount())
         return {};
     const auto *cell = pageCellAt(position);
-    const auto &group = cell ? cell->content : groupAtPosition(position);
-    const auto *mapping = group.mappingAt(position);
-    if (mapping && mapping->table)
+    const auto *floating = floatingTableAt(position);
+    if (floating && !floating->preview->editable())
+        return {};
+    const auto &group = floating ? floating->preview->content : cell ? cell->content : groupAtPosition(position);
+    const int source = floating ? position - floating->position : position;
+    const auto *mapping = group.mappingAt(source);
+    if (mapping && (mapping->table || mapping->floatingTable))
         return {};
     const auto *paragraph = m_preeditParagraph && m_preeditParagraph->mapping.source == m_body.findBlock(position).position()
         ? &*m_preeditParagraph : pageParagraphAt(position);
@@ -127,7 +139,7 @@ QList<Line> DocumentLayout::linesForParagraph(int position) const
         return lines;
     }
     const auto &document = group.document(m_body);
-    const auto block = document.findBlock(group.project(position));
+    const auto block = document.findBlock(group.project(source));
     if (!block.isValid())
         return {};
     const QPointF origin = document.documentLayout()->blockBoundingRect(block).topLeft();
@@ -137,7 +149,7 @@ QList<Line> DocumentLayout::linesForParagraph(int position) const
     for (int index = 0; index < layout->lineCount(); ++index) {
         const auto line = layout->lineAt(index);
         if (!cell) {
-            lines.append(describeLine(group, block, line, origin));
+            lines.append(describeLine(group, block, line, origin, floating));
             continue;
         }
         Line result;
@@ -190,16 +202,19 @@ DocumentLayout::CursorLocation DocumentLayout::locateCommittedCursor(int positio
         if (!caret.rect.isEmpty())
             return caret;
     }
-    const auto &group = groupAtPosition(position);
+    const auto *floating = floatingTableAt(position);
+    if (floating && !floating->preview->editable())
+        return {floating->page, QRectF(floating->rect.topLeft(), QSizeF(1.5, floating->rect.height()))};
+    const auto &group = floating ? floating->preview->content : groupAtPosition(position);
     const auto &document = group.document(m_body);
-    const int localPosition = group.project(position);
+    const int localPosition = group.project(floating ? position - floating->position : position);
     const auto block = document.findBlock(localPosition);
     if (!block.isValid())
         return {group.firstPage, {}};
     const auto origin = document.documentLayout()->blockBoundingRect(block).topLeft();
     const int offset = localPosition - block.position();
     const auto textLine = block.layout()->lineForTextPosition(offset);
-    const auto line = describeLine(group, block, textLine, origin);
+    const auto line = describeLine(group, block, textLine, origin, floating);
     const qreal x = textLine.isValid() ? line.box.left() + textLine.cursorToX(offset) - textLine.x()
                                        : line.box.left();
     return {line.pageIndex, QRectF(x, line.box.top(), 1.5, line.box.height())};
@@ -210,9 +225,12 @@ DocumentLayout::CursorLocation DocumentLayout::locateInlinePicture(int position)
     ensurePages();
     if (m_groups.empty() || position < 0 || m_body.characterAt(position) != QChar::ObjectReplacementCharacter)
         return {};
-    const auto &group = groupAtPosition(position);
+    const auto *floating = floatingTableAt(position);
+    if (floating && !floating->preview->editable())
+        return {};
+    const auto &group = floating ? floating->preview->content : groupAtPosition(position);
     auto &document = group.document(m_body);
-    const int projected = group.project(position);
+    const int projected = group.project(floating ? position - floating->position : position);
     if (document.characterAt(projected) != QChar::ObjectReplacementCharacter)
         return {};
     QTextCursor cursor(&document);
@@ -227,7 +245,7 @@ DocumentLayout::CursorLocation DocumentLayout::locateInlinePicture(int position)
     const auto line = block.layout()->lineForTextPosition(offset);
     if (!line.isValid())
         return {};
-    const auto info = describeLine(group, block, line, origin);
+    const auto info = describeLine(group, block, line, origin, floating);
     QRectF rect(QPointF(), PictureObject::displaySize(format));
     const auto extent = PictureGeometry::bounds(rect, picture->rotation).size();
     const qreal x = qMin(line.cursorToX(offset), line.cursorToX(offset, QTextLine::Trailing));
@@ -248,6 +266,15 @@ int DocumentLayout::positionAt(int index, QPointF point, int fallback) const
         return fallback;
     const auto &page = m_pages.at(index);
     const auto &group = m_groups.at(page.group);
+    for (auto it = page.floatingTables.crbegin(); it != page.floatingTables.crend(); ++it) {
+        if (!it->rect.contains(point))
+            continue;
+        if (!it->preview->editable())
+            return it->position;
+        const auto &content = it->preview->content;
+        const int hit = content.layout->documentLayout()->hitTest(point - it->origin(), Qt::FuzzyHit);
+        return it->position + qBound(0, content.sourcePosition(hit), content.end - 1);
+    }
     const QPointF local = point;
     point.setX(qBound(0.0, point.x() - page.horizontalShift, page.paper.width()));
     point.setY(page.localPage * page.paper.height() + qBound(0.0, point.y(), page.paper.height() - 0.01));
@@ -275,6 +302,17 @@ int DocumentLayout::verticalPosition(int position, int direction, qreal column, 
 {
     ensurePages();
     if (!byPage) {
+        if (!m_groups.empty()) {
+            if (const auto *floating = floatingTableAt(position); floating && floating->preview->editable()) {
+                const auto &content = floating->preview->content;
+                QTextCursor cursor(content.layout.get());
+                cursor.setPosition(content.project(position - floating->position));
+                cursor.setVerticalMovementX(qRound(m_pages.at(floating->page).body.left() + column - floating->origin().x()));
+                if (cursor.movePosition(direction < 0 ? QTextCursor::Up : QTextCursor::Down))
+                    return floating->position + qBound(0, content.sourcePosition(cursor.position()), content.end - 1);
+                return position;
+            }
+        }
         if (const auto *cell = pageCellAt(position)) {
             QTextCursor cursor(cell->content.layout.get());
             cursor.setPosition(cell->content.project(position));
@@ -388,6 +426,16 @@ void DocumentLayout::moveVisualCursor(QTextCursor &cursor, QTextCursor::MoveOper
         }
     }
     ensurePages(true);
+    if (!m_groups.empty()) {
+        if (const auto *floating = floatingTableAt(cursor.position()); floating && floating->preview->editable()) {
+            const auto &content = floating->preview->content;
+            QTextCursor visual(content.layout.get());
+            visual.setPosition(content.project(cursor.position() - floating->position));
+            if (visual.movePosition(operation))
+                cursor.setPosition(floating->position + qBound(0, content.sourcePosition(visual.position()), content.end - 1), mode);
+            return;
+        }
+    }
     const auto *group = m_groups.empty() ? nullptr : &groupAtPosition(cursor.position());
     if (!group || !group->layout) {
         cursor.movePosition(operation, mode);

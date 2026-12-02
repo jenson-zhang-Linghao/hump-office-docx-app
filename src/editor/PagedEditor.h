@@ -499,7 +499,7 @@ private:
     QTextCursor writeReferenceGroup(Reference::Group kind, const QString &instruction,
                                     const QList<Paragraph> &paragraphs, const ReferenceGroupRange &existing);
     bool buildReferenceList(Reference::Group kind);
-    void refreshReferenceValues(bool repaginate);
+    void refreshReferenceValues(bool repaginate, bool contentsOnly = false);
     void renumberReferenceNotes();
     bool deleteNoteMark(QTextCursor::MoveOperation direction);
     QString hyperlinkTarget() const;

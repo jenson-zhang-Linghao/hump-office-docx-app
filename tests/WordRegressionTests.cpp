@@ -1,4 +1,7 @@
 #include "io/docx/DocxFile.h"
+#include "io/doc/DocTable.h"
+#include "io/doc/DocXml.h"
+#include "io/docx/drawing/EmfPlusRaster.h"
 #include "editor/qt/DocumentBlock.h"
 #include "ui/window/MainWindow.h"
 #include "ui/print/DocumentPrinting.h"
@@ -13,6 +16,7 @@
 #include "model/style/GalleryStyles.h"
 #include "model/table/CellBorders.h"
 #include "io/zip/ZipPackage.h"
+#include "LegacyDocFixture.h"
 
 #include <QBuffer>
 #include <QButtonGroup>
@@ -28,6 +32,7 @@
 #include <QDir>
 #include <QDomDocument>
 #include <QFile>
+#include <QFileDialog>
 #include <QInputMethodEvent>
 #include <QInputDialog>
 #include <QLineF>
@@ -48,6 +53,7 @@
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QScreen>
+#include <QScopeGuard>
 #include <QSignalSpy>
 #include <QSlider>
 #include <QSpinBox>
@@ -56,6 +62,7 @@
 #include <QTabBar>
 #include <QTabWidget>
 #include <QTemporaryDir>
+#include <QTimer>
 #include <QTest>
 #include <QTextFrame>
 #include <QTextEdit>
@@ -120,6 +127,7 @@ private slots:
     void reviewsCommentsAndWordCounts();
     void composesCommentsAlongsideDocument();
     void insertsAndUpdatesContents();
+    void readsWordContentsControl();
     void insertsNotesCitationsAndBibliography();
     void createsCaptionsAndCrossReferences();
     void tracksAndResolvesTextRevisions();
@@ -129,6 +137,13 @@ private slots:
     void homeSortAndTableBorders();
     void opensHomeListGalleries();
     void opensLatestRequestedDocument();
+    void importsLegacyWordAndSavesDocx();
+    void editsLegacyTextNearSectionAndPageBreaks();
+    void editsUnevenLegacyTableRows();
+    void importsLegacyInlinePicture();
+    void editsLegacyMetafilePlaceholder();
+    void editsBandTextBesidePicture();
+    void rejectsInvalidLegacyWord();
     void editsParagraphSettingsAndReopens();
     void laysOutWordParagraphDefaults();
     void keepsWordDefaultSpacingAcrossScripts_data();
@@ -179,6 +194,8 @@ private slots:
     void selectsTextPicturesAndTablesTogether();
     void preservesTablePageBreakOnReopen();
     void editsCrossParagraphBookmarksAndPreservesLeadingPageBreaks();
+    void editsHeadingWithLeadingAndInlineBookmarkEnds();
+    void editsCaptionsAndLegacyHyperlinks();
     void editsMergedTableOnLandscapePage();
     void editsVerticallyMergedTableOnContinuationPage();
     void insertsAfterTrailingPreviewTable();
@@ -191,6 +208,9 @@ private slots:
     void dragsRulerAndTogglesViewGrid();
     void findsAndReplacesEditableText();
     void roundTripPreservesComplexContent();
+    void rendersEmbeddedObjectPreview();
+    void rasterizesEmfPlusWithQt();
+    void preservesFloatingCoverTableAndCharacterWidth();
     void sectionPageGeometry();
     void readsDocumentModelBeforeLayout();
     void wordPageMarginsZoomAndGuides();
@@ -535,6 +555,365 @@ void WordRegressionTests::opensLatestRequestedDocument()
     window.openPath(second);
     QTRY_COMPARE(editor->document().toPlainText(), u"Latest document"_s);
     QCOMPARE(window.windowFilePath(), second);
+}
+
+void WordRegressionTests::importsLegacyWordAndSavesDocx()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const auto source = directory.filePath(u"混排.doc"_s);
+    const auto bytes = legacyDocFixture();
+    QFile input(source);
+    QVERIFY(input.open(QIODevice::WriteOnly));
+    QCOMPARE(input.write(bytes), bytes.size());
+    input.close();
+
+    MainWindow window;
+    window.openPath(source);
+    auto *editor = window.findChild<PagedEditor *>();
+    QVERIFY(editor);
+    QTRY_COMPARE(editor->document().toPlainText(), u"Hi\t江西\n正文"_s);
+    QCOMPARE(window.windowFilePath(), source);
+    QVERIFY(editor->document().find(u"江西"_s).charFormat().fontWeight() >= QFont::Bold);
+
+    DocxFile imported;
+    QString error;
+    QVERIFY2(imported.open(source, error), qPrintable(error));
+    QVERIFY(imported.isLegacyImport());
+    QTextDocument text;
+    imported.populate(text);
+    QTextCursor cursor(&text);
+    cursor.movePosition(QTextCursor::End);
+    cursor.insertText(u"已编辑"_s);
+    QVERIFY(!imported.save(source, text, error));
+    QVERIFY(input.open(QIODevice::ReadOnly));
+    QCOMPARE(input.readAll(), bytes);
+    const auto target = directory.filePath(u"混排.docx"_s);
+    QVERIFY2(imported.save(target, text, error), qPrintable(error));
+    DocxFile roundTrip;
+    QVERIFY2(roundTrip.open(target, error), qPrintable(error));
+    QVERIFY(!roundTrip.isLegacyImport());
+    roundTrip.populate(text);
+    QCOMPARE(text.toPlainText(), u"Hi\t江西\n正文已编辑"_s);
+    QVERIFY(text.find(u"江西"_s).charFormat().fontWeight() >= QFont::Bold);
+
+    const bool usedNativeDialogs = !QCoreApplication::testAttribute(Qt::AA_DontUseNativeDialogs);
+    QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
+    const auto restore = qScopeGuard([&] {
+        QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs, !usedNativeDialogs);
+    });
+    auto *save = window.menuBar()->actions().first()->menu()->actions().at(2);
+    QCOMPARE(save->text(), u"保存"_s);
+    bool offeredDocx = false;
+    QTimer saver;
+    connect(&saver, &QTimer::timeout, &window, [&] {
+        if (auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget())) {
+            offeredDocx = dialog->selectedFiles().value(0).endsWith(u"混排.docx");
+            dialog->setDirectory(directory.path());
+            if (auto *name = dialog->findChild<QLineEdit *>(u"fileNameEdit"_s))
+                name->setText(u"编辑副本.doc"_s);
+            QMetaObject::invokeMethod(dialog, "accept", Qt::QueuedConnection);
+            saver.stop();
+        }
+    });
+    QTimer timeout;
+    timeout.setSingleShot(true);
+    connect(&timeout, &QTimer::timeout, &window, [] {
+        if (auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget()))
+            dialog->reject();
+    });
+    saver.start(20);
+    timeout.start(2000);
+    save->trigger();
+    QVERIFY(offeredDocx);
+    const auto savedPath = directory.filePath(u"编辑副本.docx"_s);
+    QCOMPARE(window.windowFilePath(), savedPath);
+    QVERIFY(roundTrip.open(savedPath, error));
+    QVERIFY(!QFile::exists(directory.filePath(u"编辑副本.doc"_s)));
+}
+
+void WordRegressionTests::editsLegacyTextNearSectionAndPageBreaks()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const auto bytes = legacyDocFixture(false, false, {}, LegacyDocLayout::PageAndSectionBreaks);
+    QFile source(directory.filePath(u"sections.doc"_s));
+    QVERIFY(source.open(QIODevice::WriteOnly));
+    QCOMPARE(source.write(bytes), bytes.size());
+    source.close();
+
+    DocxFile file;
+    QString error;
+    QVERIFY2(file.open(source.fileName(), error), qPrintable(error));
+    QCOMPARE(file.sections().size(), 2);
+    PagedEditor editor;
+    editor.load(file);
+    for (const auto label : {u"江西", u"正文", u"续写"}) {
+        QVERIFY(editor.findText(QString(label)));
+        QVERIFY(editor.canEdit());
+        QTest::keyClicks(&editor, "edited");
+    }
+    const auto nextPage = editor.document().lastBlock();
+    QVERIFY(nextPage.blockFormat().pageBreakPolicy().testFlag(QTextFormat::PageBreak_AlwaysBefore));
+    const auto output = directory.filePath(u"sections.docx"_s);
+    QVERIFY2(file.save(output, editor.document(), error), qPrintable(error));
+    DocxFile restored;
+    QVERIFY2(restored.open(output, error), qPrintable(error));
+    QCOMPARE(restored.sections().size(), 2);
+    editor.load(restored);
+    QCOMPARE(editor.document().toPlainText().count(u"edited"_s), 3);
+    QVERIFY(editor.document().lastBlock().blockFormat().pageBreakPolicy().testFlag(QTextFormat::PageBreak_AlwaysBefore));
+}
+
+void WordRegressionTests::editsUnevenLegacyTableRows()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    QString error;
+    DocxFile blank;
+    QTextDocument empty;
+    blank.populate(empty);
+    const auto path = directory.filePath(u"uneven-rows.docx"_s);
+    QVERIFY2(blank.save(path, empty, error), qPrintable(error));
+    ZipPackage package;
+    QVERIFY2(readZip(path, package, error), qPrintable(error));
+
+    auto xml = LegacyDoc::wordPart(u"document", true);
+    auto body = LegacyDoc::wordElement(xml.documentElement(), u"body");
+    LegacyDoc::DocTable table(body);
+    const QByteArray keep(1, 1);
+    QByteArray fixed(2, Qt::Uninitialized);
+    qToLittleEndian(qint16(-720), fixed.data());
+    const auto cell = [&](const QString &value) {
+        auto p = LegacyDoc::wordElement(table.activeCell(), u"p");
+        auto r = LegacyDoc::wordElement(p, u"r");
+        LegacyDoc::wordElement(r, u"t").appendChild(xml.createTextNode(value));
+        table.endCell();
+    };
+    cell(u"第一列"_s);
+    cell(u"第二列"_s);
+    table.endRow({});
+    cell(u"短行"_s);
+    table.endRow({{0x3403, keep}, {0x9407, fixed}});
+    table.finish();
+    LegacyDoc::wordElement(body, u"sectPr");
+    package.insert(u"word/document.xml"_s, xml.toByteArray(-1));
+    QVERIFY2(writeZip(path, package, error), qPrintable(error));
+
+    DocxFile file;
+    QVERIFY2(file.open(path, error), qPrintable(error));
+    PagedEditor editor;
+    editor.load(file);
+    auto *frame = qobject_cast<QTextTable *>(editor.document().rootFrame()->childFrames().value(0));
+    QVERIFY(frame);
+    QCOMPARE(frame->rows(), 2);
+    QCOMPARE(frame->columns(), 2);
+    editor.setFocus();
+    QVERIFY(editor.findText(u"短行"_s));
+    QVERIFY(editor.canEdit());
+    QTest::keyClicks(&editor, "editable");
+    const auto output = directory.filePath(u"edited.docx"_s);
+    QVERIFY2(file.save(output, editor.document(), error), qPrintable(error));
+    DocxFile reopened;
+    QVERIFY2(reopened.open(output, error), qPrintable(error));
+    editor.load(reopened);
+    QVERIFY(editor.findText(u"editable"_s));
+    QVERIFY(editor.canEdit());
+}
+
+void WordRegressionTests::rejectsInvalidLegacyWord()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    DocxFile file;
+    QString error;
+    for (const bool encrypted : {true, false}) {
+        QFile input(directory.filePath(encrypted ? u"encrypted.doc"_s : u"cycle.doc"_s));
+        const auto bytes = legacyDocFixture(encrypted, !encrypted);
+        QVERIFY(input.open(QIODevice::WriteOnly));
+        QCOMPARE(input.write(bytes), bytes.size());
+        input.close();
+        QVERIFY(!file.open(input.fileName(), error));
+        QVERIFY(error.contains(encrypted ? u"加密" : u"循环"));
+        QVERIFY(!file.isLegacyImport());
+    }
+}
+
+void WordRegressionTests::importsLegacyInlinePicture()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    QImage raster(16, 8, QImage::Format_RGB32);
+    raster.fill(QColor(u"#2184ac"_s));
+    QByteArray png;
+    QBuffer buffer(&png);
+    QVERIFY(buffer.open(QIODevice::WriteOnly));
+    QVERIFY(raster.save(&buffer, "PNG"));
+    const auto bytes = legacyDocFixture(false, false, png);
+    QFile source(directory.filePath(u"picture.doc"_s));
+    QVERIFY(source.open(QIODevice::WriteOnly));
+    QCOMPARE(source.write(bytes), bytes.size());
+    source.close();
+
+    DocxFile file;
+    QString error;
+    QVERIFY2(file.open(source.fileName(), error), qPrintable(error));
+    PagedEditor editor;
+    editor.load(file);
+    const auto drawings = editor.drawingEntries();
+    QCOMPARE(drawings.size(), 1);
+    QVERIFY(drawings.first().editable);
+    QCOMPARE(drawings.first().drawing->size, QSizeF(96, 48));
+    QCOMPARE(drawings.first().drawing->image.pixels().pixelColor(5, 3), raster.pixelColor(5, 3));
+    const auto output = directory.filePath(u"picture.docx"_s);
+    QVERIFY2(file.save(output, editor.document(), error), qPrintable(error));
+    ZipPackage package;
+    QVERIFY2(readZip(output, package, error), qPrintable(error));
+    QCOMPARE(package.value(u"word/media/image1.png"_s), png);
+}
+
+void WordRegressionTests::editsLegacyMetafilePlaceholder()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    QByteArray emf(108, '\0');
+    const auto set = [&](int at, quint32 value) { qToLittleEndian(value, emf.data() + at); };
+    set(0, 1);
+    set(4, 88);
+    set(40, 0x464d4520);
+    set(48, emf.size());
+    set(52, 2);
+    set(88, 14);
+    set(92, 20);
+    const auto bytes = legacyDocFixture(false, false, emf);
+    QFile source(directory.filePath(u"metafile.doc"_s));
+    QVERIFY(source.open(QIODevice::WriteOnly));
+    QCOMPARE(source.write(bytes), bytes.size());
+    source.close();
+
+    DocxFile file;
+    QString error;
+    QVERIFY2(file.open(source.fileName(), error), qPrintable(error));
+    PagedEditor editor;
+    editor.load(file);
+    QVERIFY(!DocumentBlock::isProtected(editor.document().firstBlock()));
+    const auto pictures = editor.drawingEntries();
+    QCOMPARE(pictures.size(), 1);
+    QVERIFY(pictures.first().editable);
+    QVERIFY(pictures.first().drawing->image.hasOnlyPlaceholder());
+    editor.selectDrawingFromPane(pictures.first().position);
+    editor.setPictureSize(QSizeF(144, 72), true);
+    editor.transformPicture(PictureTransform::RotateRight);
+    QVERIFY(!editor.compressPicture());
+    QVERIFY(!editor.removePictureBackground());
+    const auto edited = editor.selectedPicture();
+    QVERIFY(edited && edited->rotation == 90.0);
+    QTextCursor cursor(&editor.document());
+    cursor.movePosition(QTextCursor::End);
+    cursor.insertBlock();
+    PictureObject::insert(cursor, edited, {});
+
+    const auto output = directory.filePath(u"metafile.docx"_s);
+    QVERIFY2(file.save(output, editor.document(), error), qPrintable(error));
+    ZipPackage saved;
+    QVERIFY2(readZip(output, saved, error), qPrintable(error));
+    QCOMPARE(saved.value(u"word/media/image1.emf"_s), emf);
+    QCOMPARE(saved.value(u"word/media/humpk-picture-1.emf"_s), emf);
+    DocxFile reopened;
+    QVERIFY2(reopened.open(output, error), qPrintable(error));
+    editor.load(reopened);
+    QCOMPARE(editor.drawingEntries().size(), 2);
+    for (const auto &drawing : editor.drawingEntries()) {
+        QVERIFY(drawing.editable);
+        QCOMPARE(drawing.drawing->size, QSizeF(144, 72));
+        QCOMPARE(drawing.drawing->rotation, 90.0);
+    }
+}
+
+void WordRegressionTests::editsBandTextBesidePicture()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    QString error;
+    DocxFile blank;
+    QTextDocument empty;
+    blank.populate(empty);
+    const auto path = directory.filePath(u"band-picture.docx"_s);
+    QVERIFY2(blank.save(path, empty, error), qPrintable(error));
+    ZipPackage package;
+    QVERIFY2(readZip(path, package, error), qPrintable(error));
+    QImage image(12, 10, QImage::Format_ARGB32);
+    image.fill(QColor(u"#236492"_s));
+    QByteArray png;
+    QBuffer buffer(&png);
+    QVERIFY(buffer.open(QIODevice::WriteOnly));
+    QVERIFY(image.save(&buffer, "PNG"));
+
+    const auto part = u"word/logo-header.xml"_s;
+    package.insert(part, R"(<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+        xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+        xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+        xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+        xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">
+      <w:p><w:r><w:drawing><wp:inline><wp:extent cx="114300" cy="95250"/><wp:docPr id="1" name="Logo"/>
+        <a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic>
+          <pic:nvPicPr><pic:cNvPr id="0" name="Logo"/><pic:cNvPicPr/></pic:nvPicPr>
+          <pic:blipFill><a:blip r:embed="rId1"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>
+          <pic:spPr><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr>
+        </pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>
+        <w:r><w:t>正文标题</w:t></w:r>
+        <w:fldSimple w:instr="PAGE"><w:r><w:t>1</w:t></w:r></w:fldSimple>
+      </w:p></w:hdr>)");
+    package.insert(u"word/_rels/logo-header.xml.rels"_s, R"(<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Target="media/logo.png" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"/>
+    </Relationships>)");
+    package.insert(u"word/media/logo.png"_s, png);
+    const auto appendXml = [&](const QString &name, QByteArray tag, QByteArray child) {
+        auto bytes = package.value(name);
+        const auto position = bytes.lastIndexOf(tag);
+        if (position < 0)
+            return false;
+        bytes.insert(position, child);
+        package.insert(name, bytes);
+        return true;
+    };
+    QVERIFY(appendXml(u"word/_rels/document.xml.rels"_s, "</Relationships>",
+                      R"(<Relationship Id="rIdLogo" Target="logo-header.xml" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header"/>)"));
+    QVERIFY(appendXml(u"[Content_Types].xml"_s, "</Types>",
+                      R"(<Default Extension="png" ContentType="image/png"/><Override PartName="/word/logo-header.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/>)"));
+    const auto mainPart = u"word/document.xml"_s;
+    QDomDocument xml;
+    QVERIFY(bool(xml.setContent(package.value(mainPart))));
+    auto section = xml.documentElement().elementsByTagName(u"w:sectPr"_s).at(0);
+    QVERIFY(!section.isNull());
+    auto reference = xml.createElement(u"w:headerReference"_s);
+    reference.setAttribute(u"w:type"_s, u"default"_s);
+    reference.setAttribute(u"xmlns:r"_s, QString(LegacyDoc::RelationshipNamespace));
+    reference.setAttribute(u"r:id"_s, u"rIdLogo"_s);
+    section.insertBefore(reference, section.firstChild());
+    package.insert(mainPart, xml.toByteArray(-1));
+    QVERIFY2(writeZip(path, package, error), qPrintable(error));
+
+    DocxFile file;
+    QVERIFY2(file.open(path, error), qPrintable(error));
+    QTextDocument header;
+    QVERIFY(file.populateEditableBand(part, header));
+    auto cursor = header.find(u"正文标题"_s);
+    QVERIFY(!cursor.isNull());
+    cursor.insertText(u"已修改页眉"_s);
+    QVERIFY(file.updateBand(part, header));
+    auto band = file.sections().first().headers[0];
+    QVERIFY(band);
+    const auto &runs = std::get<Paragraph>(band->blocks.first()).runs;
+    QVERIFY(std::ranges::any_of(runs, [](const Run &run) { return run.picture != nullptr; }));
+    file.populate(empty);
+    const auto copy = directory.filePath(u"edited-band.docx"_s);
+    QVERIFY2(file.save(copy, empty, error), qPrintable(error));
+    QVERIFY2(readZip(copy, package, error), qPrintable(error));
+    QCOMPARE(package.value(u"word/media/logo.png"_s), png);
+    QVERIFY(package.value(part).contains(QStringLiteral("已修改页眉").toUtf8()));
+    QVERIFY(package.value(part).contains("fldSimple"));
+    QVERIFY(package.value(part).contains("r:embed=\"rId1\""));
 }
 
 void WordRegressionTests::insertsCoverAndBlankPages()
@@ -914,6 +1293,97 @@ void WordRegressionTests::insertsAndUpdatesContents()
     QCOMPARE(editor->referenceTargets().size(), 2);
     QVERIFY(editor->insertContents());
     QCOMPARE(editor->document().firstBlock().next().next().text(), u"Renamed heading\t2"_s);
+}
+
+void WordRegressionTests::readsWordContentsControl()
+{
+    QTemporaryDir folder;
+    const auto input = folder.filePath(u"word-contents.docx"_s);
+    const auto output = folder.filePath(u"saved-contents.docx"_s);
+    QString error;
+    DocxFile blank;
+    QTextDocument body;
+    blank.populate(body);
+    QVERIFY2(blank.save(input, body, error), qPrintable(error));
+    ZipPackage parts;
+    QVERIFY2(readZip(input, parts, error), qPrintable(error));
+    parts[u"word/document.xml"_s] = R"(<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:body>
+  <w:p><w:r><w:t>Cover</w:t></w:r></w:p>
+  <w:p><w:pPr><w:sectPr/></w:pPr></w:p>
+  <w:sdt>
+    <w:sdtPr><w:id w:val="812"/><w:docPartObj><w:docPartGallery w:val="Table of Contents"/></w:docPartObj></w:sdtPr>
+    <w:sdtContent>
+      <w:p><w:r><w:t>Contents title</w:t></w:r></w:p>
+      <w:p>
+        <w:pPr><w:tabs><w:tab w:val="right" w:leader="dot" w:pos="9061"/></w:tabs>
+          <w:ind w:left="420" w:right="105" w:firstLine="424"/>
+        </w:pPr>
+        <w:r><w:fldChar w:fldCharType="begin"/></w:r>
+        <w:r><w:instrText> TOC \o "1-2" \h </w:instrText></w:r>
+        <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+        <w:hyperlink w:anchor="_TocTarget">
+          <w:r><w:t>Chapter</w:t></w:r>
+          <w:r><w:tab/></w:r>
+          <w:r><w:rPr><w:webHidden/></w:rPr><w:fldChar w:fldCharType="begin"/></w:r>
+          <w:r><w:instrText> PAGEREF _TocTarget \h </w:instrText></w:r>
+          <w:r><w:rPr><w:webHidden/></w:rPr></w:r>
+          <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+          <w:r><w:t>99</w:t></w:r>
+          <w:r><w:fldChar w:fldCharType="end"/></w:r>
+        </w:hyperlink>
+      </w:p>
+      <w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>
+    </w:sdtContent>
+  </w:sdt>
+  <w:p>
+    <w:pPr><w:pageBreakBefore/><w:outlineLvl w:val="0"/></w:pPr>
+    <w:bookmarkStart w:id="4" w:name="OtherName"/><w:bookmarkStart w:id="5" w:name="_TocTarget"/>
+    <w:r><w:t>Chapter</w:t></w:r>
+    <w:bookmarkEnd w:id="5"/><w:bookmarkEnd w:id="4"/>
+  </w:p>
+  <w:sectPr><w:pgNumType w:fmt="upperRoman" w:start="4"/></w:sectPr>
+</w:body></w:document>)";
+    QVERIFY2(writeZip(input, parts, error), qPrintable(error));
+
+    DocxFile file;
+    QVERIFY2(file.open(input, error), qPrintable(error));
+    PagedEditor editor;
+    editor.resize(960, 760);
+    editor.load(file);
+    editor.show();
+    const auto entry = editor.document().find(u"Chapter\tV"_s).block();
+    QVERIFY(entry.isValid());
+    QVERIFY(editor.hasReferenceGroup(Reference::Group::Contents));
+    QVERIFY(!editor.document().isModified() && !editor.document().isUndoAvailable());
+    QCOMPARE(entry.previous().text(), u"Contents title"_s);
+    QVERIFY(entry.blockFormat().boolProperty(Reference::TabLeader));
+    QCOMPARE(entry.begin().fragment().charFormat().anchorHref(), u"#_TocTarget"_s);
+    QCOMPARE(editor.pageForPosition(entry.position()), 2);
+    QCOMPARE(editor.pageForPosition(editor.document().lastBlock().position()), 3);
+    editor.jumpToPage(2);
+    const auto &layout = editor.layoutForPrinting();
+    QCOMPARE(layout.linesForParagraph(entry.position()).size(), 1);
+    const auto position = layout.locateCursor(entry.position() + 1);
+    const auto numberEnd = layout.locateCursor(entry.position() + entry.length() - 1).rect.x();
+    QVERIFY(numberEnd > layout.pages().at(1).body.right() - 16);
+    QVERIFY(numberEnd < layout.pages().at(1).body.right());
+    const auto point = (editor.viewPage(2).paper.topLeft() + position.rect.center() * editor.viewScale()).toPoint();
+    QTest::mouseClick(editor.viewport(), Qt::LeftButton, Qt::NoModifier, point);
+    QCOMPARE(editor.Editor::cursor().block(), editor.document().lastBlock());
+
+    QVERIFY2(file.save(output, editor.document(), error), qPrintable(error));
+    QVERIFY2(readZip(output, parts, error), qPrintable(error));
+    const auto xml = parts.value(u"word/document.xml"_s);
+    QVERIFY(xml.contains("w:sdtContent") && xml.contains("812") && xml.contains("Table of Contents"));
+    QVERIFY(xml.contains("PAGEREF _TocTarget") && xml.contains(">V</w:t>"));
+    DocxFile reopened;
+    QVERIFY2(reopened.open(output, error), qPrintable(error));
+    editor.load(reopened);
+    QVERIFY(editor.hasReferenceGroup(Reference::Group::Contents));
+    QCOMPARE(editor.document().find(u"Chapter\tV"_s).block().previous().text(), u"Contents title"_s);
+    QVERIFY(editor.insertContents());
+    QCOMPARE(editor.document().find(u"Chapter\tV"_s).block().previous().text(), u"Contents title"_s);
 }
 
 void WordRegressionTests::insertsNotesCitationsAndBibliography()
@@ -3369,6 +3839,172 @@ void WordRegressionTests::editsCrossParagraphBookmarksAndPreservesLeadingPageBre
     QCOMPARE(editor.currentPage(), 3);
 }
 
+void WordRegressionTests::editsHeadingWithLeadingAndInlineBookmarkEnds()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const auto path = directory.filePath(u"heading.docx"_s);
+    const auto savedPath = directory.filePath(u"heading-edited.docx"_s);
+    QString error;
+    DocxFile blank;
+    QTextDocument empty;
+    blank.populate(empty);
+    QVERIFY2(blank.save(path, empty, error), qPrintable(error));
+    ZipPackage package;
+    QVERIFY2(readZip(path, package, error), qPrintable(error));
+    const auto main = u"word/document.xml"_s;
+    package[main] = R"(
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+  <w:p><w:bookmarkStart w:id="1" w:name="Earlier"/><w:r><w:t>Lead</w:t></w:r></w:p>
+  <w:p>
+    <w:pPr><w:outlineLvl w:val="0"/></w:pPr>
+    <w:bookmarkStart w:id="2" w:name="Point"/>
+    <w:bookmarkStart w:id="3" w:name="_TocChapter"/>
+    <w:bookmarkStart w:id="4" w:name="_TocAlternate"/>
+    <w:bookmarkEnd w:id="1"/><w:bookmarkEnd w:id="2"/>
+    <w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">System </w:t></w:r>
+    <w:bookmarkEnd w:id="3"/>
+    <w:r><w:rPr><w:b/></w:rPr><w:t>overview</w:t></w:r>
+    <w:bookmarkEnd w:id="4"/>
+  </w:p>
+  <w:sectPr/>
+</w:body></w:document>)";
+    QVERIFY2(writeZip(path, package, error), qPrintable(error));
+
+    DocxFile file;
+    QVERIFY2(file.open(path, error), qPrintable(error));
+    PagedEditor editor;
+    editor.load(file);
+    const auto heading = editor.document().begin().next();
+    QCOMPARE(heading.text(), u"System overview"_s);
+    QVERIFY(!DocumentBlock::isProtected(heading));
+    QCOMPARE(heading.begin().fragment().charFormat().fontWeight(), int(QFont::Bold));
+    QCOMPARE(file.bookmarkSource(u"_TocChapter"_s), 1);
+    QCOMPARE(file.bookmarkSource(u"_TocAlternate"_s), 1);
+
+    editor.jumpToText(heading.position());
+    QTest::keyClicks(&editor, "Updated ");
+    editor.jumpToText(heading.position(), heading.position() + int(heading.text().size()));
+    editor.clearFormatting();
+    QVERIFY2(file.save(savedPath, editor.document(), error), qPrintable(error));
+    ZipPackage saved;
+    QVERIFY2(readZip(savedPath, saved, error), qPrintable(error));
+    QDomDocument xml;
+    QVERIFY(xml.setContent(saved.value(main)));
+    const auto edited = xml.documentElement().firstChildElement(u"w:body"_s)
+        .firstChildElement(u"w:p"_s).nextSiblingElement(u"w:p"_s);
+    QStringList markers;
+    QString text;
+    for (auto node = edited.firstChildElement(); !node.isNull(); node = node.nextSiblingElement()) {
+        if (node.tagName() == u"w:r") {
+            text += node.text();
+        } else if (node.tagName() == u"w:bookmarkStart" || node.tagName() == u"w:bookmarkEnd") {
+            markers.append(node.tagName() + u':' + node.attribute(u"w:id"_s) + u'@' + QString::number(text.size()));
+        }
+    }
+    QCOMPARE(text, u"Updated System overview"_s);
+    QCOMPARE(markers, (QStringList{u"w:bookmarkStart:2@0"_s, u"w:bookmarkStart:3@0"_s, u"w:bookmarkStart:4@0"_s,
+                                   u"w:bookmarkEnd:1@0"_s, u"w:bookmarkEnd:2@0"_s,
+                                   u"w:bookmarkEnd:3@15"_s, u"w:bookmarkEnd:4@23"_s}));
+
+    DocxFile reopened;
+    QVERIFY2(reopened.open(savedPath, error), qPrintable(error));
+    editor.load(reopened);
+    QCOMPARE(editor.document().begin().next().text(), text);
+    QVERIFY(!DocumentBlock::isProtected(editor.document().begin().next()));
+    QCOMPARE(reopened.bookmarkSource(u"_TocChapter"_s), 1);
+}
+
+void WordRegressionTests::editsCaptionsAndLegacyHyperlinks()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const auto path = directory.filePath(u"fields.docx"_s);
+    const auto savedPath = directory.filePath(u"fields-edited.docx"_s);
+    QString error;
+    DocxFile blank;
+    QTextDocument empty;
+    blank.populate(empty);
+    QVERIFY2(blank.save(path, empty, error), qPrintable(error));
+    ZipPackage package;
+    QVERIFY2(readZip(path, package, error), qPrintable(error));
+    const auto main = u"word/document.xml"_s;
+    package[main] = R"(
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+ <w:p>
+  <w:r><w:t xml:space="preserve">Figure </w:t></w:r>
+  <w:r><w:rPr><w:b/></w:rPr><w:fldChar w:fldCharType="begin"/></w:r>
+  <w:r><w:rPr><w:b/></w:rPr><w:instrText xml:space="preserve"> STYLEREF 1 \s </w:instrText></w:r>
+  <w:r><w:rPr><w:b/></w:rPr><w:fldChar w:fldCharType="separate"/></w:r>
+  <w:r><w:rPr><w:b/></w:rPr><w:t>4</w:t></w:r>
+  <w:r><w:rPr><w:b/></w:rPr><w:fldChar w:fldCharType="end"/></w:r>
+  <w:r><w:noBreakHyphen/></w:r>
+  <w:fldSimple w:instr=" SEQ Figure \* ARABIC "><w:r><w:t>1</w:t></w:r></w:fldSimple>
+  <w:r><w:t xml:space="preserve"> Architecture</w:t></w:r>
+ </w:p>
+ <w:p>
+  <w:r><w:t xml:space="preserve">See </w:t></w:r>
+  <w:r><w:fldChar w:fldCharType="begin"/></w:r>
+  <w:r><w:instrText xml:space="preserve"> HYPERLINK "https://example.com/standard" \t "_blank" </w:instrText></w:r>
+  <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+  <w:r><w:rPr><w:i/></w:rPr><w:t>the standard</w:t></w:r>
+  <w:r><w:fldChar w:fldCharType="end"/></w:r>
+  <w:r><w:t>.</w:t></w:r>
+ </w:p>
+ <w:p>
+  <w:fldSimple w:instr=' HYPERLINK \l "Section" '><w:r><w:t>Jump</w:t></w:r></w:fldSimple>
+ </w:p>
+ <w:p><w:bookmarkStart w:id="1" w:name="Section"/><w:r><w:t>Target</w:t></w:r><w:bookmarkEnd w:id="1"/></w:p>
+ <w:sectPr/>
+</w:body></w:document>)";
+    QVERIFY2(writeZip(path, package, error), qPrintable(error));
+
+    DocxFile file;
+    QVERIFY2(file.open(path, error), qPrintable(error));
+    PagedEditor editor;
+    editor.load(file);
+    const auto &document = editor.document();
+    const auto caption = document.begin();
+    const auto citation = caption.next();
+    QCOMPARE(caption.text(), u"Figure 4\u20111 Architecture"_s);
+    QCOMPARE(citation.text(), u"See the standard."_s);
+    QVERIFY(!DocumentBlock::isProtected(caption));
+    QVERIFY(!DocumentBlock::isProtected(citation));
+    const auto link = document.find(u"the standard"_s);
+    QVERIFY(link.charFormat().fontItalic());
+    QCOMPARE(link.charFormat().anchorHref(), u"https://example.com/standard"_s);
+    QCOMPARE(document.find(u"Jump"_s).charFormat().anchorHref(), u"#Section"_s);
+
+    editor.jumpToText(caption.position() + caption.length() - 1);
+    QTest::keyClicks(&editor, " diagram");
+    editor.jumpToText(citation.position());
+    QTest::keyClicks(&editor, "Please ");
+    QVERIFY2(file.save(savedPath, document, error), qPrintable(error));
+    ZipPackage saved;
+    QVERIFY2(readZip(savedPath, saved, error), qPrintable(error));
+    const auto xml = saved.value(main);
+    QVERIFY(xml.contains("STYLEREF 1 \\s"));
+    QVERIFY(xml.contains("SEQ Figure \\* ARABIC"));
+    QVERIFY(xml.contains("noBreakHyphen"));
+    QVERIFY(xml.contains("\\t &quot;_blank&quot;"));
+
+    DocxFile reopened;
+    QVERIFY2(reopened.open(savedPath, error), qPrintable(error));
+    editor.load(reopened);
+    QCOMPARE(document.begin().text(), u"Figure 4\u20111 Architecture diagram"_s);
+    QCOMPARE(document.begin().next().text(), u"Please See the standard."_s);
+    const auto reopenedLink = document.find(u"the standard"_s);
+    QCOMPARE(reopenedLink.charFormat().anchorHref(), u"https://example.com/standard"_s);
+    editor.jumpToText(reopenedLink.selectionStart() + 1);
+    editor.clearHyperlink();
+    QVERIFY2(reopened.save(savedPath, document, error), qPrintable(error));
+    DocxFile withoutLink;
+    QVERIFY2(withoutLink.open(savedPath, error), qPrintable(error));
+    editor.load(withoutLink);
+    QVERIFY(!document.find(u"the standard"_s).charFormat().isAnchor());
+    QCOMPARE(document.find(u"Jump"_s).charFormat().anchorHref(), u"#Section"_s);
+}
+
 void WordRegressionTests::preservesTablePageBreakOnReopen()
 {
     QTemporaryDir directory;
@@ -3652,7 +4288,7 @@ void WordRegressionTests::insertsAfterTrailingPreviewTable()
     const auto main = u"word/document.xml"_s;
     parts[main] = R"(<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
       <w:body><w:tbl><w:tblGrid><w:gridCol w:w="3000"/><w:gridCol w:w="3000"/></w:tblGrid>
-        <w:tr><w:trPr><w:cantSplit/></w:trPr><w:tc><w:tcPr><w:gridSpan w:val="2"/></w:tcPr><w:p><w:r><w:t>Merged cell</w:t></w:r></w:p></w:tc></w:tr>
+        <w:tr><w:trPr><w:cantSplit/><w:trHeight w:val="440" w:hRule="atLeast"/></w:trPr><w:tc><w:tcPr><w:gridSpan w:val="2"/></w:tcPr><w:p><w:r><w:t>Merged cell</w:t></w:r></w:p></w:tc></w:tr>
       </w:tbl></w:body></w:document>)";
     QVERIFY2(writeZip(path, parts, error), qPrintable(error));
 
@@ -5804,6 +6440,293 @@ void WordRegressionTests::findsAndReplacesEditableText()
     editor.undo();
     QCOMPARE(editor.document().toPlainText(), u"alpha! alphabet 中文 alpha!"_s);
     QVERIFY(!editor.document().isModified());
+}
+
+void WordRegressionTests::preservesFloatingCoverTableAndCharacterWidth()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const auto path = directory.filePath(u"cover.docx"_s);
+    QString error;
+    DocxFile blank;
+    QTextDocument source;
+    blank.populate(source);
+    QVERIFY2(blank.save(path, source, error), qPrintable(error));
+    ZipPackage package;
+    QVERIFY2(readZip(path, package, error), qPrintable(error));
+    const auto main = u"word/document.xml"_s;
+    const auto xml = R"(<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:rPr><w:rFonts w:ascii="Arial"/><w:sz w:val="48"/></w:rPr><w:t>Cover title</w:t></w:r></w:p>
+    <w:p><w:r><w:rPr><w:rFonts w:ascii="Arial"/><w:w w:val="80"/><w:sz w:val="48"/></w:rPr><w:t>Cover title</w:t></w:r></w:p>
+    <w:p/>
+    <w:tbl>
+      <w:tblPr>
+        <w:tblpPr w:horzAnchor="page" w:vertAnchor="page" w:tblpX="2401" w:tblpY="4801"/>
+        <w:tblBorders><w:left w:val="single" w:sz="4" w:color="C00000"/></w:tblBorders>
+      </w:tblPr>
+      <w:tblGrid><w:gridCol w:w="1800"/></w:tblGrid>
+      <w:tr><w:trPr><w:cantSplit/></w:trPr>
+        <w:tc><w:tcPr><w:shd w:fill="F4D281"/></w:tcPr>
+          <w:p><w:r><w:t>Status</w:t></w:r></w:p><w:p><w:r><w:t>Draft</w:t></w:r></w:p>
+        </w:tc>
+      </w:tr>
+    </w:tbl>
+    <w:p><w:r><w:t>Below the anchor</w:t></w:r></w:p>
+    <w:tbl>
+      <w:tblPr><w:jc w:val="center"/></w:tblPr>
+      <w:tblGrid><w:gridCol w:w="1000"/><w:gridCol w:w="2000"/></w:tblGrid>
+      <w:tr><w:trPr><w:cantSplit/></w:trPr>
+        <w:tc><w:tcPr><w:vMerge w:val="restart"/></w:tcPr><w:p><w:r><w:t>Owner</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>Prepared</w:t></w:r></w:p></w:tc>
+      </w:tr>
+      <w:tr><w:trPr><w:cantSplit/></w:trPr>
+        <w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc>
+        <w:tc><w:p><w:r><w:t>Approved</w:t></w:r></w:p></w:tc>
+      </w:tr>
+    </w:tbl>
+    <w:sectPr><w:pgSz w:w="10000" w:h="14000"/><w:pgMar w:top="1000" w:bottom="1000" w:left="1000" w:right="1000"/></w:sectPr>
+  </w:body>
+</w:document>)";
+    package.insert(main, xml);
+    QVERIFY2(writeZip(path, package, error), qPrintable(error));
+
+    DocxFile file;
+    QVERIFY2(file.open(path, error), qPrintable(error));
+    PagedEditor editor;
+    editor.resize(940, 850);
+    editor.load(file);
+    editor.show();
+    QApplication::processEvents();
+    auto &body = editor.document();
+    const auto first = body.firstBlock();
+    const auto scaled = first.next();
+    QCOMPARE(scaled.begin().fragment().charFormat().intProperty(QTextFormat::FontStretch), 80);
+    const auto draft = body.find(u"Draft"_s);
+    const auto approved = body.find(u"Approved"_s);
+    QVERIFY(draft.currentTable());
+    QVERIFY(approved.currentTable());
+    QCOMPARE(approved.currentTable()->cellAt(1, 0).rowSpan(), 2);
+    auto &layout = editor.layoutForPrinting();
+    const auto normalWidth = layout.linesForParagraph(first.position()).first().textWidth;
+    const auto scaledWidth = layout.linesForParagraph(scaled.position()).first().textWidth;
+    QVERIFY(qAbs(scaledWidth / normalWidth - 0.8) < 0.04);
+    QCOMPARE(layout.pages().first().floatingTables.size(), 1);
+    const auto table = layout.pages().first().floatingTables.first();
+    const auto page = layout.pages().first();
+    const auto approvalHandle = std::ranges::find(page.tableHandles, approved.currentTable()->firstPosition(),
+                                                  &DocumentLayout::TableHandle::position);
+    QVERIFY(approvalHandle != page.tableHandles.cend());
+    QVERIFY(qAbs(approvalHandle->rect.right() - (page.body.center().x() - 100)) < 14);
+    QVERIFY(qAbs(table.rect.left() - (120 - 5.4) * 96 / 72) < 1);
+    QVERIFY(qAbs(table.rect.top() - 320) < 1);
+    const auto draftCaret = layout.locateCursor(draft.selectionStart());
+    QCOMPARE(draftCaret.page, 0);
+    QCOMPARE(layout.positionAt(draftCaret.page, draftCaret.rect.center(), -1), draft.selectionStart());
+    const auto below = body.find(u"Below the anchor"_s);
+    QVERIFY(layout.locateCursor(below.selectionStart()).rect.top() < table.rect.top());
+    QImage preview(layout.pages().first().paper.toSize(), QImage::Format_ARGB32_Premultiplied);
+    preview.fill(Qt::white);
+    QPainter painter(&preview);
+    layout.drawPrintedPage(painter, 0);
+    painter.end();
+    const auto swatch = QPoint(qRound(table.rect.center().x()), qRound(table.rect.top()) + 2);
+    QCOMPARE(preview.pixelColor(swatch), QColor(u"#F4D281"_s));
+    int redBorderRows = 0;
+    for (int y = qCeil(table.rect.top()) + 2; y < qFloor(table.rect.bottom()) - 2; ++y) {
+        for (int x = qFloor(table.rect.left()) - 2; x <= qCeil(table.rect.left()) + 2; ++x) {
+            const auto pixel = preview.pixelColor(x, y);
+            if (pixel.red() - pixel.green() > 75 && qAbs(pixel.green() - pixel.blue()) < 20) {
+                ++redBorderRows;
+                break;
+            }
+        }
+    }
+    QVERIFY(redBorderRows > table.rect.height() / 2);
+
+    const auto clickAt = [&](const DocumentLayout::CursorLocation &caret) {
+        const qreal pageWidth = layout.pages().first().paper.width();
+        const QPointF origin(qMax(24.0, (editor.viewport()->width() - pageWidth) / 2), 24);
+        QTest::mouseClick(editor.viewport(), Qt::LeftButton, Qt::NoModifier, (origin + caret.rect.center()).toPoint());
+        QVERIFY(editor.isInTable());
+        QVERIFY(editor.canEdit());
+    };
+    clickAt(draftCaret);
+    QInputMethodEvent input;
+    input.setCommitString(u"已改"_s);
+    QApplication::sendEvent(&editor, &input);
+    QVERIFY(body.find(u"已改Draft"_s).currentTable());
+    clickAt(layout.locateCursor(body.find(u"Approved"_s).selectionStart()));
+    QTest::keyClicks(&editor, "OK ");
+    QVERIFY(body.find(u"OK Approved"_s).currentTable());
+
+    // Force the writer to rebuild the edited run and preserve the positioning markup.
+    QTextCursor edit(scaled);
+    edit.movePosition(QTextCursor::EndOfBlock);
+    edit.insertText(u" edited"_s, scaled.begin().fragment().charFormat());
+    const auto saved = directory.filePath(u"edited-cover.docx"_s);
+    QVERIFY2(file.save(saved, editor.document(), error), qPrintable(error));
+    ZipPackage result;
+    QVERIFY2(readZip(saved, result, error), qPrintable(error));
+    QVERIFY(result.value(main).contains("w:w w:val=\"80\""));
+    QVERIFY(result.value(main).contains("w:tblpX=\"2401\""));
+    QCOMPARE(result.value(main).count("<w:cantSplit"), 3);
+    DocxFile reopened;
+    QVERIFY2(reopened.open(saved, error), qPrintable(error));
+    editor.load(reopened);
+    QVERIFY(editor.document().find(u"已改Draft"_s).currentTable());
+    QVERIFY(editor.document().find(u"OK Approved"_s).currentTable());
+}
+
+void WordRegressionTests::rasterizesEmfPlusWithQt()
+{
+    // An EMF+ header followed by a translation, a solid rectangle and a gradient rectangle.
+    const auto bytes = QByteArray::fromHex(
+        "01000000580000000a000000140000006e000000460000000000000000000000000a0000"
+        "0005000020454d46000001004c0100000300000004000000000000000000000000000000"
+        "6400000032000000190000000d00000046000000e0000000d4000000454d462b01400000"
+        "1c000000100000000210c0db0000000060000000600000002a4000002400000018000000"
+        "0000803f00000000000000000000803f000020410000a0410a4000802400000018000000"
+        "49702aff010000000000a0400000c0400000f0410000a041084003013c00000030000000"
+        "0210c0db040000000000000004000000000034420000c040000020420000a0410000ffff"
+        "ff0000ff00000000000000000a4000002400000018000000030000000100000000003442"
+        "0000c040000020420000a041024000000c000000000000000e0000001400000000000000"
+        "0000000014000000");
+    const auto raster = Docx::rasterizeEmfPlus(bytes);
+    QCOMPARE(raster.size(), QSize(200, 100));
+    QCOMPARE(raster.pixelColor(5, 5).alpha(), 0);
+    QCOMPARE(raster.pixelColor(20, 20), QColor(u"#2a7049"_s));
+    const auto left = raster.pixelColor(100, 20);
+    const auto right = raster.pixelColor(155, 20);
+    QVERIFY(left.red() > left.blue());
+    QVERIFY(right.blue() > right.red());
+    QVERIFY(Docx::rasterizeEmfPlus(bytes.chopped(1)).isNull());
+    auto invalid = bytes;
+    invalid[92] = 1; // The outer comment cannot have a one-byte record length.
+    QVERIFY(Docx::rasterizeEmfPlus(invalid).isNull());
+}
+
+void WordRegressionTests::rendersEmbeddedObjectPreview()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const auto input = directory.filePath(u"embedded.docx"_s);
+    const auto output = directory.filePath(u"saved.docx"_s);
+    QString error;
+    DocxFile blank;
+    QTextDocument text;
+    blank.populate(text);
+    QVERIFY2(blank.save(input, text, error), qPrintable(error));
+    ZipPackage parts;
+    QVERIFY2(readZip(input, parts, error), qPrintable(error));
+    const auto documentPart = u"word/document.xml"_s;
+    const auto previewPart = u"word/media/preview.png"_s;
+    const auto objectPart = u"word/embeddings/diagram.vsd"_s;
+    parts.insert(documentPart, R"(<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+      xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office"
+      xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+      <w:body><w:p><w:r><w:t>Before</w:t></w:r></w:p>
+        <w:p><w:pPr><w:spacing w:line="360" w:lineRule="auto"/></w:pPr><w:r><w:object w:dxaOrig="4000" w:dyaOrig="4000">
+          <v:shape id="_x0000_i1" style="width:90pt;height:60pt"><v:imagedata r:id="rId9"/></v:shape>
+          <o:OLEObject Type="Embed" ProgID="Visio.Drawing.11" ShapeID="_x0000_i1" r:id="rId10"/>
+        </w:object></w:r></w:p>
+        <w:p><w:r><w:t>Caption</w:t></w:r></w:p><w:sectPr/>
+      </w:body></w:document>)");
+    parts.insert(u"word/_rels/document.xml.rels"_s, R"(<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId9" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/preview.png"/>
+      <Relationship Id="rId10" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/oleObject" Target="embeddings/diagram.vsd"/>
+    </Relationships>)");
+    QImage image(12, 8, QImage::Format_ARGB32);
+    image.fill(QColor(u"#3187be"_s));
+    QByteArray png;
+    QBuffer buffer(&png);
+    QVERIFY(buffer.open(QIODevice::WriteOnly));
+    QVERIFY(image.save(&buffer, "PNG"));
+    parts.insert(previewPart, png);
+    parts.insert(objectPart, QByteArray("original embedded drawing"));
+    QVERIFY2(writeZip(input, parts, error), qPrintable(error));
+
+    DocxFile file;
+    QVERIFY2(file.open(input, error), qPrintable(error));
+    file.populate(text);
+    const auto block = text.firstBlock().next();
+    QVERIFY(!DocumentBlock::isProtected(block));
+    const auto preview = PictureObject::fromFormat(block.begin().fragment().charFormat());
+    QVERIFY(preview);
+    QCOMPARE(preview->size, QSizeF(120, 80));
+    QCOMPARE(preview->image.pixels().pixelColor(3, 3), image.pixelColor(3, 3));
+    QImage metrics(1, 1, QImage::Format_ARGB32_Premultiplied);
+    DocumentLayout layout(text, metrics);
+    layout.setSections(file.sections());
+    const auto line = layout.linesForParagraph(block.position()).first();
+    const auto caption = layout.locateCursor(block.next().position());
+    QVERIFY(caption.rect.top() - line.box.bottom() < 25);
+    QTextCursor edit(&text);
+    edit.insertText(u"Edited "_s);
+    QVERIFY2(file.save(output, text, error), qPrintable(error));
+    ZipPackage saved;
+    QVERIFY2(readZip(output, saved, error), qPrintable(error));
+    QCOMPARE(saved.value(objectPart), parts.value(objectPart));
+    QCOMPARE(saved.value(previewPart), png);
+    QVERIFY(saved.value(documentPart).contains("OLEObject"));
+    DocxFile reopened;
+    QVERIFY2(reopened.open(output, error), qPrintable(error));
+    reopened.populate(text);
+    QVERIFY(PictureObject::fromFormat(text.firstBlock().next().begin().fragment().charFormat()));
+
+    PagedEditor editor;
+    editor.resize(960, 760);
+    editor.load(reopened);
+    editor.show();
+    const int position = editor.document().firstBlock().next().position();
+    const auto &geometry = editor.layoutForPrinting();
+    const auto onScreen = [&](QPointF point) {
+        return (editor.viewPage(1).paper.topLeft() + point * editor.viewScale()).toPoint();
+    };
+    const auto center = [&] { return geometry.locateInlinePicture(position).rect.center(); };
+    QTest::mouseClick(editor.viewport(), Qt::LeftButton, Qt::NoModifier, onScreen(center()));
+    QVERIFY(editor.canCut());
+    editor.setPictureSize(QSizeF(150, 100), true);
+    QCOMPARE(editor.selectedPicture()->size, QSizeF(150, 100));
+
+    const auto start = center();
+    const auto destination = start + QPointF(70, 45);
+    QTest::mousePress(editor.viewport(), Qt::LeftButton, Qt::NoModifier, onScreen(start));
+    QTest::mouseMove(editor.viewport(), onScreen(destination));
+    QTest::mouseRelease(editor.viewport(), Qt::LeftButton, Qt::NoModifier, onScreen(destination));
+    QVERIFY(editor.selectedPicture() && editor.selectedPicture()->anchor.has_value());
+    QVERIFY(QLineF(geometry.pages().first().pictures.first().rect.center(), destination).length() < 4);
+    editor.transformPicture(PictureTransform::RotateRight);
+    QCOMPARE(editor.selectedPicture()->rotation, 90.0);
+    const auto transformed = directory.filePath(u"transformed.docx"_s);
+    QVERIFY2(reopened.save(transformed, editor.document(), error), qPrintable(error));
+
+    QVERIFY2(readZip(transformed, saved, error), qPrintable(error));
+    QCOMPARE(saved.value(objectPart), parts.value(objectPart));
+    QCOMPARE(saved.value(previewPart), png);
+    const auto transformedXml = saved.value(documentPart);
+    QVERIFY(transformedXml.contains("mc:Choice") && transformedXml.contains("mc:Fallback"));
+    QVERIFY(transformedXml.contains("wp:anchor") && transformedXml.contains("OLEObject"));
+    QDomDocument xml;
+    QVERIFY(bool(xml.setContent(transformedXml, QDomDocument::ParseOption::UseNamespaceProcessing)));
+
+    DocxFile moved;
+    QVERIFY2(moved.open(transformed, error), qPrintable(error));
+    editor.load(moved);
+    const auto entries = editor.drawingEntries();
+    QCOMPARE(entries.size(), 1);
+    QVERIFY(entries.first().editable && entries.first().drawing->anchor.has_value());
+    QCOMPARE(entries.first().drawing->size, QSizeF(150, 100));
+    QCOMPARE(entries.first().drawing->rotation, 90.0);
+    editor.selectDrawingFromPane(entries.first().position);
+    editor.setPictureWrapping(std::nullopt);
+    const auto inlineAgain = directory.filePath(u"inline-again.docx"_s);
+    QVERIFY2(moved.save(inlineAgain, editor.document(), error), qPrintable(error));
+    QVERIFY2(readZip(inlineAgain, saved, error), qPrintable(error));
+    QCOMPARE(saved.value(objectPart), parts.value(objectPart));
+    const auto inlineXml = saved.value(documentPart);
+    QCOMPARE(inlineXml.count("<mc:AlternateContent"), 1);
+    QVERIFY(inlineXml.contains("wp:inline") && inlineXml.contains("OLEObject"));
 }
 
 void WordRegressionTests::roundTripPreservesComplexContent()

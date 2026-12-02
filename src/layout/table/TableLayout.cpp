@@ -1,6 +1,7 @@
 #include "layout/table/TableLayout.h"
 #include "editor/qt/PictureObject.h"
 #include "layout/QtTextGeometry.h"
+#include "layout/text/WordFont.h"
 #include "model/table/Table.h"
 #include "layout/table/TableWidths.h"
 
@@ -28,7 +29,27 @@ void TableLayout::appendPreviewCell(QTextCursor &cursor, const TableCell &cell, 
         }
         const auto *protect = std::get_if<ProtectedBlock>(&content);
         const auto &paragraph = protect ? protect->placeholder : std::get<Paragraph>(content);
-        const auto format = m_geometry.paragraph(paragraph.format);
+        auto format = paragraph.format;
+        if (format.lineHeightType() == QTextBlockFormat::SingleHeight
+            || format.lineHeightType() == QTextBlockFormat::ProportionalHeight) {
+            auto &document = *cursor.document();
+            const auto *device = document.documentLayout()->paintDevice();
+            qreal songHeight = 0;
+            for (const auto &run : paragraph.runs) {
+                if (!run.picture && QStringView(run.text).trimmed().isEmpty())
+                    continue;
+                const auto height = WordFont::songLineHeight(run.format, run.text, document.defaultFont(),
+                    device ? device->logicalDpiY() : 96);
+                if (run.picture || height <= 0 || (songHeight > 0 && songHeight != height)) {
+                    songHeight = 0;
+                    break;
+                }
+                songHeight = height;
+            }
+            if (songHeight > 0)
+                format.setLineHeight(format.lineHeight(songHeight), QTextBlockFormat::FixedHeight);
+        }
+        format = m_geometry.paragraph(format);
         if (reuseBlock) {
             cursor.setBlockFormat(format);
             // The first block of a table cell shares its character format with the cell marker.
@@ -42,7 +63,7 @@ void TableLayout::appendPreviewCell(QTextCursor &cursor, const TableCell &cell, 
                 const auto usable = width - paragraph.format.leftMargin() - paragraph.format.rightMargin();
                 PictureObject::insert(cursor, run.picture, run.format, QSizeF(qMax(1.0, usable), pageBodyHeight), true);
             } else {
-                cursor.insertText(run.text, run.format);
+                cursor.insertText(run.text, WordFont::displayFormat(run.format, WordFont::hasEastAsianGlyph(run.text)));
             }
         }
     }
@@ -318,9 +339,15 @@ QTextTable *TableLayout::appendEditable(QTextCursor &cursor, const QTextTable &s
 {
     auto format = source.format();
     const auto widths = TableWidths::fit(source, width);
-    format.setLeftMargin(widths.left);
+    const auto alignment = format.hasProperty(TableFloatingPlacement) ? Qt::AlignLeft : format.alignment();
+    const qreal extra = qMax(0.0, qFloor(width) - 1 - widths.content - widths.left - widths.right);
+    const qreal offset = alignment.testFlag(Qt::AlignRight) ? extra
+        : alignment.testFlag(Qt::AlignHCenter) ? extra / 2 : 0;
+    // Resolve alignment against the body or parent cell, not Qt's document width.
+    format.setAlignment(Qt::AlignLeft);
+    format.setLeftMargin(widths.left + offset);
     format.setRightMargin(widths.right);
-    format.setWidth(QTextLength(QTextLength::FixedLength, widths.content + widths.left + widths.right));
+    format.setWidth(QTextLength(QTextLength::FixedLength, widths.content + widths.left + widths.right + offset));
     format.setColumnWidthConstraints(widths.columns);
     auto *table = cursor.insertTable(source.rows(), source.columns(), m_geometry.table(format));
     for (int row = 0; row < source.rows(); ++row) {

@@ -1,4 +1,5 @@
 #include "layout/DocumentLayout.h"
+#include "model/reference/References.h"
 #include "editor/qt/DocumentBlock.h"
 #include "layout/table/TableLayout.h"
 #include "model/table/CellBorders.h"
@@ -32,6 +33,48 @@ CellParagraph fitCellParagraph(QTextBlockFormat format, qreal textWidth, qreal e
     return {format, textWidth - qMin(indent, availableIndent)};
 }
 
+}
+
+QTextTable *DocumentLayout::appendLayoutTable(QTextCursor &cursor, const QTextTable &source,
+                                             LayoutGroup &group, qreal width, qreal em, int sourceOrigin) const
+{
+    QList<QTextTableCell> diagonalCells;
+    bool hasVerticalMerge = false;
+    TableLayout tableLayout(m_geometry);
+    auto *projected = tableLayout.appendEditable(cursor, source, width, em,
+        [&](QTextCursor &text, const QTextTableCell &from, const QTextTableCell &to, qreal textWidth) {
+            hasVerticalMerge |= from.rowSpan() > 1;
+            const auto cellFormat = from.format().toTableCellFormat();
+            if (CellBorders::pen(cellFormat, 4).style() != Qt::NoPen || CellBorders::pen(cellFormat, 5).style() != Qt::NoPen)
+                diagonalCells.append(to);
+            bool reuseBlock = true;
+            for (auto it = from.begin(); !it.atEnd(); ++it) {
+                if (const auto *nested = qobject_cast<QTextTable *>(it.currentFrame())) {
+                    appendLayoutTable(text, *nested, group, textWidth, em, sourceOrigin);
+                    reuseBlock = true;
+                    continue;
+                }
+                const auto cellBlock = it.currentBlock();
+                if (!cellBlock.isValid())
+                    continue;
+                const auto [format, cellWidth] = fitCellParagraph(displayBlockFormat(cellBlock), textWidth, em);
+                if (reuseBlock) {
+                    text.setBlockFormat(m_geometry.paragraph(format));
+                    text.setCharFormat(cellBlock.charFormat());
+                } else {
+                    text.insertBlock(m_geometry.paragraph(format), cellBlock.charFormat());
+                }
+                reuseBlock = false;
+                auto mapping = appendProjectedParagraph(text, cellBlock, format, group.availableSize, cellWidth);
+                mapping.source -= sourceOrigin;
+                group.hasFloatingPictures |= mapping.hasFloatingPictures;
+                group.appendParagraph(std::move(mapping));
+            }
+        });
+    group.editableTables.append({source.firstPosition() - sourceOrigin, projected, width, hasVerticalMerge});
+    for (const auto &cell : diagonalCells)
+        group.diagonalCells.append({projected, cell});
+    return projected;
 }
 
 void DocumentLayout::createSectionLayout(const PageSection &section, LayoutGroup &group) const
@@ -72,62 +115,54 @@ void DocumentLayout::createSectionLayout(const PageSection &section, LayoutGroup
                                 qreal cellWidth = 0) {
         group.appendParagraph(appendProjectedParagraph(cursor, block, blockFormat, group.availableSize, cellWidth));
         const auto &mapping = group.paragraphs.back();
+        group.hasTabLeaders |= blockFormat.boolProperty(Reference::TabLeader);
         group.hasFloatingPictures |= mapping.hasFloatingPictures;
         group.canPaintLines &= mapping.canPaintLines;
     };
-    const auto appendTable = [&](const auto &appendTable, QTextCursor &cursor, const QTextTable &source, qreal width) -> void {
-        QList<QTextTableCell> diagonalCells;
-        bool hasVerticalMerge = false;
-        auto *projected = tableLayout.appendEditable(cursor, source, width, em,
-                [&](QTextCursor &text, const QTextTableCell &from, const QTextTableCell &to, qreal textWidth) {
-                    hasVerticalMerge |= from.rowSpan() > 1;
-                    const auto cellFormat = from.format().toTableCellFormat();
-                    if (CellBorders::pen(cellFormat, 4).style() != Qt::NoPen || CellBorders::pen(cellFormat, 5).style() != Qt::NoPen)
-                        diagonalCells.append(to);
-                    bool reuseBlock = true;
-                    for (auto it = from.begin(); !it.atEnd(); ++it) {
-                        if (const auto *nested = qobject_cast<QTextTable *>(it.currentFrame())) {
-                            appendTable(appendTable, text, *nested, textWidth);
-                            reuseBlock = true;
-                            continue;
-                        }
-                        const auto cellBlock = it.currentBlock();
-                        if (!cellBlock.isValid())
-                            continue;
-                        const auto [format, cellWidth] = fitCellParagraph(displayBlockFormat(cellBlock), textWidth, em);
-                        if (reuseBlock) {
-                            text.setBlockFormat(m_geometry.paragraph(format));
-                            text.setCharFormat(cellBlock.charFormat());
-                        } else {
-                            text.insertBlock(m_geometry.paragraph(format), cellBlock.charFormat());
-                        }
-                        reuseBlock = false;
-                        appendText(text, cellBlock, format, cellWidth);
-                    }
-                });
-        group.editableTables.append({source.firstPosition(), projected, width, hasVerticalMerge});
-        for (const auto &cell : diagonalCells)
-            group.diagonalCells.append({projected, cell});
+    const auto appendFloating = [&](int position, int length, std::shared_ptr<const FloatingTablePreview> table) {
+        QTextBlockFormat marker;
+        marker.setLineHeight(0, QTextBlockFormat::FixedHeight);
+        if (newBlock)
+            cursor.setBlockFormat(marker);
+        else
+            cursor.insertBlock(marker);
+        PositionMapping mapping{position, length, cursor.block()};
+        mapping.floatingTable = std::move(table);
+        group.appendParagraph(std::move(mapping));
+        group.hasFloatingTables = true;
+        newBlock = false;
     };
     for (auto block = m_body.findBlock(group.start); block.isValid() && block.position() < group.end;) {
         if (const auto *source = QTextCursor(block).currentTable()) {
             group.canPaintLines = false;
-            appendTable(appendTable, cursor, *source, width);
+            if (auto floating = createFloatingTable(*source, *document, QSizeF(width, height), em)) {
+                appendFloating(source->firstPosition(), source->lastPosition() + 1 - source->firstPosition(), std::move(floating));
+            } else {
+                appendLayoutTable(cursor, *source, group, width, em);
+                newBlock = true;
+            }
             block = m_body.findBlock(source->lastPosition() + 1);
-            newBlock = true;
             continue;
         }
         const auto index = block.blockFormat().property(DocumentBlock::TableIndex);
         if (index.isValid() && index.toInt() >= 0 && index.toInt() < m_tables.size()) {
             group.canPaintLines = false;
-            auto *table = tableLayout.appendPreview(cursor, m_tables.at(index.toInt()), width, height);
+            const auto &source = m_tables.at(index.toInt());
+            if (source.placement) {
+                if (auto preview = createFloatingTable(source, *document, QSizeF(width, height))) {
+                    appendFloating(block.position(), block.length(), std::move(preview));
+                    block = block.next();
+                    continue;
+                }
+            }
+            auto *table = tableLayout.appendPreview(cursor, source, width, height);
             group.appendParagraph({block.position(), block.length(), {}, table});
             cursor.setPosition(table->lastPosition() + 1);
             block = block.next();
             newBlock = true;
             continue;
         }
-        const auto blockFormat = displayBlockFormat(block);
+        const auto blockFormat = displayBlockFormat(block, width);
         if (newBlock) {
             cursor.setBlockFormat(m_geometry.paragraph(blockFormat));
             if (block.position() == group.start)
@@ -164,7 +199,8 @@ std::optional<DocumentLayout::ParagraphEdit> DocumentLayout::paragraphEdit(const
         return {};
     const auto change = *m_textChange;
     const auto *previous = group.mappingAt(change.position);
-    if (!previous || previous->table || change.position + change.removed >= previous->source + previous->length + priorShift)
+    if (!previous || previous->table || previous->floatingTable
+        || change.position + change.removed >= previous->source + previous->length + priorShift)
         return {};
     const int sourceShift = change.added - change.removed;
     const auto source = m_body.findBlock(previous->source);
@@ -240,7 +276,7 @@ std::optional<DocumentLayout::ProjectionUpdate> DocumentLayout::updateProjectedP
     const auto following = target.next();
     const auto oldBounds = canReusePages ? layout->blockBoundingRect(target) : QRectF();
     const auto oldFollowing = canReusePages && following.isValid() ? layout->blockBoundingRect(following) : QRectF();
-    const auto format = displayBlockFormat(source);
+    const auto format = displayBlockFormat(source, group.availableSize.width());
     const auto lineFormat = m_geometry.paragraph(format);
     next.insertions.clear();
     next.hasFloatingPictures = false;
@@ -289,7 +325,7 @@ bool DocumentLayout::updateProjectedParagraphBreak(qsizetype groupIndex) const
         return false;
     const auto first = group.paragraphIndex.at(index);
     const auto last = group.paragraphIndex.at(tailIndex);
-    if (first->table || last->table)
+    if (first->table || last->table || first->floatingTable || last->floatingTable)
         return false;
     int lastLength = last->length;
     if (m_pageParagraph) {
@@ -335,7 +371,7 @@ bool DocumentLayout::updateProjectedParagraphBreak(qsizetype groupIndex) const
         return false;
 
     const auto paragraph = [&](const QTextBlock &block) {
-        const auto format = displayBlockFormat(block);
+        const auto format = displayBlockFormat(block, table ? 0 : group.availableSize.width());
         if (!table)
             return CellParagraph{format, 0};
         const TableLayout tableLayout(m_geometry);

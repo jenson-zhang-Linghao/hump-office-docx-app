@@ -80,7 +80,7 @@ QList<PlacedPicture> DocumentLayout::placePictures(const PageSection &section, L
             }
         }
     }
-    if (candidates.isEmpty()) {
+    if (candidates.isEmpty() && !group.hasFloatingTables) {
         group.hasWrappingPictures = false;
         return {};
     }
@@ -146,7 +146,7 @@ QList<PlacedPicture> DocumentLayout::placePictures(const PageSection &section, L
     const auto byLayer = [](const PlacedPicture &a, const PlacedPicture &b) {
         return a.picture->anchor->zOrder < b.picture->anchor->zOrder;
     };
-    group.hasWrappingPictures = std::ranges::any_of(candidates, [](const Candidate &candidate) {
+    group.hasWrappingPictures = group.hasFloatingTables || std::ranges::any_of(candidates, [](const Candidate &candidate) {
         return candidate.picture->anchor->wrap != PictureWrap::None;
     });
     if (!group.hasWrappingPictures) {
@@ -162,6 +162,25 @@ QList<PlacedPicture> DocumentLayout::placePictures(const PageSection &section, L
     for (const auto &picture : placed)
         wrapBounds.append(wrappingBounds(picture));
 
+    const auto tableBox = [&](const PositionMapping &mapping) {
+        const auto next = mapping.projectedBlock.next();
+        const qreal anchor = layout->blockBoundingRect(next.isValid() ? next : mapping.projectedBlock).top();
+        const int page = qMax(0, qFloor(anchor / pageHeight));
+        const bool insideLeft = (group.firstPage + page) % 2 == 0;
+        const qreal shift = section.mirrorMargins && !insideLeft ? section.margins.right() - section.margins.left() : 0;
+        const QRectF paper(-shift, page * pageHeight, section.paper.width(), pageHeight);
+        const auto &preview = *mapping.floatingTable;
+        const auto rect = floatingTableRect(preview, paper, body.translated(0, paper.top()), anchor, insideLeft);
+        return AnchorLayout::WrapBox{rect.marginsAdded(preview.placement.distance), page};
+    };
+    QList<AnchorLayout::WrapBox> tableBoxes;
+    if (group.hasFloatingTables) {
+        for (const auto &mapping : group.paragraphs) {
+            if (mapping.floatingTable)
+                tableBoxes.append(tableBox(mapping));
+        }
+    }
+    qsizetype nextTable = 0;
     qsizetype nextAnchor = 0;
     for (auto &mapping : group.paragraphs) {
         while (nextAnchor < candidates.size() && candidates.at(nextAnchor).source < mapping.source + mapping.length) {
@@ -176,6 +195,10 @@ QList<PlacedPicture> DocumentLayout::placePictures(const PageSection &section, L
             }
             ++nextAnchor;
         }
+        if (mapping.floatingTable) {
+            tableBoxes[nextTable++] = tableBox(mapping);
+            continue;
+        }
         if (mapping.table)
             continue;
         const auto block = mapping.projectedBlock;
@@ -183,7 +206,9 @@ QList<PlacedPicture> DocumentLayout::placePictures(const PageSection &section, L
         const auto intersectsParagraph = [&](const QRectF &bounds) {
             return !bounds.isNull() && bounds.top() < original.bottom() && bounds.bottom() > original.top();
         };
-        if (std::ranges::none_of(wrapBounds, intersectsParagraph))
+        const bool wrapsTable = !QTextCursor(block).currentTable()
+            && std::ranges::any_of(tableBoxes, [&](const auto &box) { return intersectsParagraph(box.bounds); });
+        if (!wrapsTable && std::ranges::none_of(wrapBounds, intersectsParagraph))
             continue;
         const auto *table = QTextCursor(block).currentTable();
         std::optional<QTextTableCell> cell;
@@ -193,7 +218,7 @@ QList<PlacedPicture> DocumentLayout::placePictures(const PageSection &section, L
                 cell = hit;
         }
         QList<PlacedPicture> obstacles;
-        bool wrapsParagraph = false;
+        bool wrapsParagraph = wrapsTable;
         for (int i = 0; i < candidates.size(); ++i) {
             const auto &picture = placed.at(i);
             if (picture.picture->anchor->wrap == PictureWrap::None
@@ -210,7 +235,8 @@ QList<PlacedPicture> DocumentLayout::placePictures(const PageSection &section, L
         const qreal width = cell ? tableLayout.cellContentWidth(*table, *cell) : body.width();
         const auto paragraph = QRectF(x + format.leftMargin(), original.top(),
                                       qMax(1.0, width - format.leftMargin() - format.rightMargin()), original.height());
-        const auto insertions = AnchorFlow::reflow(block, paragraph, body, pageHeight, obstacles, m_device);
+        const QList<AnchorLayout::WrapBox> boxes = table ? QList<AnchorLayout::WrapBox>{} : tableBoxes;
+        const auto insertions = AnchorFlow::reflow(block, paragraph, body, pageHeight, obstacles, boxes, m_device);
         if (insertions.isEmpty())
             continue;
 

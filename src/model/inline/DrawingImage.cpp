@@ -19,6 +19,13 @@ struct DrawingImage::EncodedImage
     qsizetype id;
 };
 
+struct DrawingImage::Metafile
+{
+    QString extension;
+    std::function<QByteArray()> readBytes;
+    bool placeholder;
+};
+
 DrawingImage::DrawingImage(QImage image) : m_image(std::move(image)) {}
 
 DrawingImage::CacheRef DrawingImage::createCache()
@@ -66,5 +73,15 @@ QImage DrawingImage::pixels() const
 
 bool DrawingImage::operator==(const DrawingImage &other) const
 {
-    return m_encoded == other.m_encoded && m_image.cacheKey() == other.m_image.cacheKey();
+    return m_encoded == other.m_encoded && m_image.cacheKey() == other.m_image.cacheKey()
+        && m_metafile == other.m_metafile;
 }
+
+void DrawingImage::keepMetafile(const QString &extension, std::function<QByteArray()> readBytes, bool placeholder)
+{
+    m_metafile = std::make_shared<Metafile>(Metafile{extension, std::move(readBytes), placeholder});
+}
+
+QString DrawingImage::metafileExtension() const { return m_metafile ? m_metafile->extension : QString(); }
+QByteArray DrawingImage::metafileBytes() const { return m_metafile ? m_metafile->readBytes() : QByteArray(); }
+bool DrawingImage::hasOnlyPlaceholder() const { return m_metafile && m_metafile->placeholder; }

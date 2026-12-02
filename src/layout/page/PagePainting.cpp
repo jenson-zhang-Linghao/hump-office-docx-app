@@ -1,6 +1,7 @@
 #include "layout/DocumentLayout.h"
 #include "editor/qt/PictureObject.h"
 #include "layout/drawing/PictureGeometry.h"
+#include "model/reference/References.h"
 
 #include <QAbstractTextDocumentLayout>
 #include <QPainter>
@@ -9,6 +10,18 @@
 #include <initializer_list>
 
 namespace {
+
+void paintTabLeader(QPainter &painter, const QTextLine &line, QPointF origin, const QString &text)
+{
+    const qsizetype tab = text.lastIndexOf(u'\t');
+    if (tab < line.textStart() || tab + 1 >= line.textStart() + line.textLength())
+        return;
+    const qreal left = line.cursorToX(int(tab));
+    const qreal right = line.cursorToX(int(tab) + 1);
+    const qreal baseline = origin.y() + line.y() + line.ascent() - 1;
+    for (qreal x = qMin(left, right) + 2; x <= qMax(left, right) - 2; x += 3.5)
+        painter.drawPoint(QPointF(origin.x() + x, baseline));
+}
 
 void highlightPicture(QPainter &painter, const QRectF &rect, qreal angle, const QRectF &clip,
                       const QColor &color, bool mixed)
@@ -192,6 +205,21 @@ void DocumentLayout::paintPage(QPainter &painter, int index, const QPalette &pal
         }
         document.documentLayout()->draw(&painter, context);
     }
+    if (group.hasTabLeaders) {
+        painter.save();
+        painter.setClipRect(bodySlice, Qt::IntersectClip);
+        painter.setPen(palette.color(QPalette::Text));
+        for (const auto &line : linesOnPage(page, group)) {
+            const auto &block = line.paragraph->projectedBlock;
+            if (block.blockFormat().boolProperty(Reference::TabLeader)
+                && std::ranges::none_of(overlays, [&](const auto *overlay) {
+                    return overlay && overlay->mapping.projectedBlock == block;
+                })) {
+                paintTabLeader(painter, block.layout()->lineAt(line.lineInParagraph), line.origin, block.text());
+            }
+        }
+        painter.restore();
+    }
     const bool drawGuides = showTableGuides && !page.tableGuides.isEmpty();
     if (!page.tableDiagonals.isEmpty() || drawGuides) {
         painter.save();
@@ -243,8 +271,38 @@ void DocumentLayout::paintPage(QPainter &painter, int index, const QPalette &pal
             painter.save();
             painter.setPen(palette.color(QPalette::Text));
             overlay->layout->draw(&painter, overlay->origin);
+            if (overlay->mapping.projectedBlock.blockFormat().boolProperty(Reference::TabLeader)) {
+                for (int i = 0; i < overlay->layout->lineCount(); ++i)
+                    paintTabLeader(painter, overlay->layout->lineAt(i), overlay->origin, overlay->layout->text());
+            }
             painter.restore();
         }
+    }
+    for (const auto &table : page.floatingTables) {
+        painter.save();
+        // Qt can paint a collapsed border outside the layout frame rectangle.
+        // The page already clips the table at the paper edges.
+        painter.translate(table.origin());
+        const auto &content = table.preview->content;
+        QAbstractTextDocumentLayout::PaintContext context;
+        context.palette = palette;
+        if (table.preview->editable()) {
+            for (const auto &selection : selections) {
+                if (selection.document() != &m_body || !selection.hasSelection())
+                    continue;
+                const int begin = qMax(0, selection.selectionStart() - table.position);
+                const int end = qMin(content.end - 1, selection.selectionEnd() - table.position);
+                if (begin >= end)
+                    continue;
+                auto &range = context.selections.emplaceBack();
+                range.cursor = QTextCursor(content.layout.get());
+                range.cursor.setPosition(content.project(begin));
+                range.cursor.setPosition(content.project(end), QTextCursor::KeepAnchor);
+                range.format.setBackground(selectionBackground.style() == Qt::NoBrush ? palette.highlight() : selectionBackground);
+            }
+        }
+        content.layout->documentLayout()->draw(&painter, context);
+        painter.restore();
     }
     if (header)
         drawPageBand(painter, page, *header, palette);

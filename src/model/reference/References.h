@@ -32,6 +32,7 @@ inline constexpr int GroupStart = QTextFormat::UserProperty + 50;
 inline constexpr int GroupEnd = QTextFormat::UserProperty + 51;
 inline constexpr int BibliographyStyle = QTextFormat::UserProperty + 52;
 inline constexpr int TabLeader = QTextFormat::UserProperty + 53;
+inline constexpr int ContentsEntry = QTextFormat::UserProperty + 57;
 
 int outlineLevel(const QTextBlockFormat &format);
 QString fieldName(QStringView instruction);

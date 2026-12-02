@@ -29,8 +29,15 @@ struct ReferenceGeometry
 };
 
 QRectF place(const Picture &picture, const ReferenceGeometry &geometry);
+QRectF place(QSizeF size, const AnchorAxis &horizontal, const AnchorAxis &vertical, const ReferenceGeometry &geometry);
 QRectF wrapBounds(const PlacedPicture &picture);
-QList<QRectF> clearSpans(const QRectF &band, int page, const QList<PlacedPicture> &pictures);
+struct WrapBox
+{
+    QRectF bounds;
+    int page;
+};
+QList<QRectF> clearSpans(const QRectF &band, int page, const QList<PlacedPicture> &pictures,
+                        const QList<WrapBox> &boxes = {});
 void paint(QPainter &painter, const PlacedPicture &picture);
 
 }

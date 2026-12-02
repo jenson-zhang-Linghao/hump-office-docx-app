@@ -20,6 +20,7 @@ public:
     ~DocxFile();
 
     bool open(const QString &path, QString &error);
+    bool isLegacyImport() const;
     void populate(QTextDocument &document);
     bool save(const QString &path, const QTextDocument &document, QString &error) const;
     int bookmarkSource(const QString &name) const;

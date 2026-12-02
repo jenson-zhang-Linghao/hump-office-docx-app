@@ -1,10 +1,10 @@
 # HumpWord
 
-基于 C++20、Qt 6 Widgets 和 libarchive 的原生 DOCX 编辑器。当前版本以 macOS 为首个验证平台。
+基于 C++20、Qt 6 Widgets 和 libarchive 的原生 Word 文档编辑器。当前版本以 macOS 为首个验证平台。
 
 ## 构建与启动
 
-需要 CMake 3.21+、支持 C++20 的编译器和 Qt 6.5+。macOS 构建可以使用 SDK 自带的 libarchive。其他平台构建需要 libarchive 开发包。
+需要 CMake 3.21+、支持 C++20 的编译器和 Qt 6.5+。macOS 构建可以使用 SDK 自带的 libarchive 和 zlib。其他平台构建需要 libarchive 和 zlib 开发包。
 
 ```sh
 cmake -S . -B build -DCMAKE_PREFIX_PATH="$(brew --prefix qtbase)"
@@ -21,6 +21,7 @@ build/HumpWord.app/Contents/MacOS/HumpWord "/path/to/document.docx"
 ## 当前支持
 
 - 新建、打开、保存和另存为 DOCX。
+- 导入未加密的 Word 97–2003 `.doc`，支持中英文正文、常用格式、表格、分节、页眉页脚和受支持的嵌入图片。编辑后另存为 DOCX。加密文档、复杂绘图和部分旧版对象需要原应用处理。
 - 功能区沿用在线版的「开始、插入、引用、审阅、视图」顺序和工具分组，图标随应用打包。窄窗口可横向滚动功能区。
 - 按节显示纸张和页边距，支持自动分页、显式分页、奇偶页分节和缩放。
 - 页眉页脚预览支持首页、奇偶页和跨节继承。分页变化时会更新页码、总页数和当前节的页数。
@@ -56,6 +57,7 @@ build/HumpWord.app/Contents/MacOS/HumpWord "/path/to/document.docx"
 | `src/model/graphic`、`src/layout/drawing` | 预设形状及其填充和轮廓，形状路径与绘制，绘图对象的尺寸和变换。 |
 | `src/model/table` | 表格列、行和单元格。每个单元格都能容纳段落及嵌套表格。 |
 | `src/io/docx`、`src/io/docx/table`、`src/io/zip` | DOCX 文档和段落读写、表格导入导出、ZIP 打包。 |
+| `src/io/doc` | 读取 Word 97–2003 的 OLE 复合文件和 Word 二进制流，生成原生编辑器使用的 DOCX 部件。 |
 | `src/ui/window`、`src/ui/ribbon`、`src/ui/find` | 主窗口和菜单、功能区和表格网格、查找替换。功能区沿用在线版图标，授权随资源打包。 |
 
 DOCX 打开时先读取内容树、分节、样式和编号，再将可编辑内容装入 Qt。保存时从当前编辑内容提取快照，复杂对象和未修改的内容沿用原始 XML。段落和文字格式使用 Qt 的格式值，光标和撤销历史由编辑器维护。编号定义和段落引用已可读取，列表标记排版仍列在功能对照清单中。

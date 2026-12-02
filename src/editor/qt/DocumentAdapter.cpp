@@ -25,6 +25,8 @@ QTextTableFormat editableTableFormat(const Table &table)
 {
     auto format = table.format;
     format.setProperty(SourceTable, table.sourceIndex);
+    if (table.placement)
+        format.setProperty(TableFloatingPlacement, QVariant::fromValue(*table.placement));
     if (table.indent.type() == QTextLength::FixedLength && format.alignment() == Qt::AlignLeft)
         format.setLeftMargin(table.indent.rawValue());
     QList<qreal> grid;
@@ -228,6 +230,7 @@ std::shared_ptr<const Table> captureTable(const QTextTable &source, const QList<
 {
     auto table = std::make_shared<Table>();
     table->format = source.format();
+    table->format.clearProperty(TableFloatingPlacement);
     if (table->format.hasProperty(SourceTable)) {
         table->sourceIndex = table->format.intProperty(SourceTable);
         table->format.clearProperty(SourceTable);
@@ -371,11 +374,13 @@ void clearClipboardAnnotations(Paragraph &paragraph, bool &removedDeletedText)
     paragraph.textFormat = Reference::textFormat(paragraph.textFormat);
     paragraph.textFormat.clearProperty(RevisionMark::Property);
     paragraph.textFormat.clearProperty(DocumentBlock::CommentIds);
+    paragraph.textFormat.clearProperty(DocumentBlock::BookmarkBoundary);
     const auto removed = paragraph.runs.removeIf([](const Run &run) { return RevisionMark::from(run.format).isDeletion(); });
     removedDeletedText |= removed > 0;
     for (auto &run : paragraph.runs) {
         run.format.clearProperty(RevisionMark::Property);
         run.format.clearProperty(DocumentBlock::CommentIds);
+        run.format.clearProperty(DocumentBlock::BookmarkBoundary);
         run.format = Reference::textFormat(run.format);
     }
 }

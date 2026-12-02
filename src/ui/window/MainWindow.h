@@ -34,6 +34,7 @@ private:
     Ribbon *m_ribbon = nullptr;
     std::unique_ptr<DocxFile> m_file;
     QString m_path;
+    bool m_importNeedsSaveAs = false;
     quint64 m_openRequest = 0;
     QAction *m_undo = nullptr;
     QAction *m_redo = nullptr;

@@ -2,7 +2,9 @@
 #include "io/docx/DocxParagraph.h"
 #include "io/docx/DocxXml.h"
 
+#include <QRegularExpression>
 #include <QSet>
+#include <QUrl>
 #include <QUuid>
 #include <algorithm>
 
@@ -19,12 +21,22 @@ QString fieldControl(const QDomElement &run)
 bool supportedInlineField(QStringView instruction)
 {
     const auto name = Reference::fieldName(instruction);
-    return name == u"CITATION" || name == u"REF" || name == u"PAGEREF" || name == u"SEQ";
+    return name == u"CITATION" || name == u"REF" || name == u"PAGEREF" || name == u"SEQ" || name == u"STYLEREF"
+        || name == u"PAGE" || name == u"NUMPAGES" || name == u"SECTIONPAGES"
+        || (name == u"HYPERLINK" && !hyperlinkFieldTarget(instruction).isEmpty());
+}
+
+QDomElement runPayload(const QDomElement &run)
+{
+    auto token = run.firstChildElement();
+    if (isWord(token, u"rPr"))
+        token = token.nextSiblingElement();
+    return token;
 }
 
 bool standaloneControl(const QDomElement &run, QStringView name)
 {
-    const auto token = run.firstChildElement();
+    const auto token = runPayload(run);
     return isWord(run, u"r") && isWord(token, name) && token.nextSiblingElement().isNull();
 }
 
@@ -59,6 +71,31 @@ QDomElement appendBib(QDomDocument &xml, QDomElement parent, QStringView name, c
 
 }
 
+QString hyperlinkFieldTarget(QStringView instruction)
+{
+    if (Reference::fieldName(instruction) != u"HYPERLINK")
+        return {};
+    static const QRegularExpression location(uR"rx((?:^|\s)\\l\s+(?:"([^"]+)"|([^\s\\]+)))rx"_s,
+                                              QRegularExpression::CaseInsensitiveOption);
+    const auto match = location.matchView(instruction);
+    const auto bookmark = match.captured(1).isEmpty() ? match.captured(2) : match.captured(1);
+    const auto target = Reference::fieldArgument(instruction);
+    if (target.isEmpty())
+        return bookmark.isEmpty() ? QString{} : u'#' + bookmark;
+    if (target.startsWith(u'#'))
+        return target.size() > 1 ? target : QString{};
+    auto url = QUrl(target);
+    const auto scheme = url.scheme();
+    const bool website = (scheme == u"http" || scheme == u"https") && !url.host().isEmpty();
+    const bool email = scheme == u"mailto" && !url.path().isEmpty();
+    if (!url.isValid() || (!website && !email))
+        return {};
+    if (bookmark.isEmpty())
+        return target;
+    url.setFragment(bookmark);
+    return url.toString();
+}
+
 std::optional<InlineReference> inlineReference(const QDomElement &first)
 {
     InlineReference field;
@@ -78,6 +115,9 @@ std::optional<InlineReference> inlineReference(const QDomElement &first)
                 break;
             } else if (!separated && standaloneControl(run, u"instrText")) {
                 field.instruction += child(run, u"instrText").text();
+            } else if (!separated && runPayload(run).isNull()) {
+                // Word can put a formatting-only run between the instruction and its result.
+                continue;
             } else if (separated && token.isEmpty()) {
                 field.runs.append(run);
             } else {
@@ -138,6 +178,31 @@ std::optional<ReferenceSection> referenceSection(const QDomElement &first, const
             return {};
     }
     return {};
+}
+
+QDomElement contentsControl(const QDomElement &element, const Styles &styles)
+{
+    if (!isWord(element, u"sdt"))
+        return {};
+    const auto gallery = child(child(child(element, u"sdtPr"), u"docPartObj"), u"docPartGallery");
+    if (attr(gallery, u"val").compare(u"Table of Contents", Qt::CaseInsensitive) != 0)
+        return {};
+    const auto content = child(element, u"sdtContent");
+    bool found = false;
+    for (auto paragraph = content.firstChildElement(); !paragraph.isNull(); paragraph = paragraph.nextSiblingElement()) {
+        if (!isWord(paragraph, u"p") || !child(child(paragraph, u"pPr"), u"sectPr").isNull())
+            return {};
+        if (!found) {
+            if (const auto group = referenceSection(paragraph, styles); group && group->kind == Reference::Group::Contents) {
+                found = true;
+                paragraph = group->last;
+                continue;
+            }
+        }
+        if (!simpleParagraph(paragraph, styles))
+            return {};
+    }
+    return found ? content : QDomElement{};
 }
 
 void appendFieldStart(QDomDocument &xml, QDomElement paragraph, const QString &instruction)

@@ -72,10 +72,14 @@ QRectF place(const Picture &picture, const ReferenceGeometry &g)
     const auto &anchor = *picture.anchor;
     if (anchor.simplePosition)
         return {g.paper.topLeft() + *anchor.simplePosition, picture.size};
+    return place(picture.size, anchor.horizontal, anchor.vertical, g);
+}
 
+QRectF place(QSizeF size, const AnchorAxis &horizontal, const AnchorAxis &vertical, const ReferenceGeometry &g)
+{
     qreal x = g.column.left();
     qreal w = g.column.width();
-    auto reference = anchor.horizontal.reference;
+    auto reference = horizontal.reference;
     if (reference == AnchorReference::InsideMargin || reference == AnchorReference::OutsideMargin) {
         reference = (reference == AnchorReference::InsideMargin) == g.insideLeft
             ? AnchorReference::LeftMargin : AnchorReference::RightMargin;
@@ -92,7 +96,7 @@ QRectF place(const Picture &picture, const ReferenceGeometry &g)
 
     qreal y = g.paragraph.top();
     qreal h = 0;
-    switch (anchor.vertical.reference) {
+    switch (vertical.reference) {
     case AnchorReference::Page: y = g.paper.top(); h = g.paper.height(); break;
     case AnchorReference::TopMargin: y = g.paper.top(); h = g.body.top() - y; break;
     case AnchorReference::BottomMargin: y = g.body.bottom(); h = g.paper.bottom() - y; break;
@@ -103,8 +107,8 @@ QRectF place(const Picture &picture, const ReferenceGeometry &g)
     case AnchorReference::Line: y = g.line.top(); h = g.line.height(); break;
     default: break;
     }
-    return {QPointF(coordinate(anchor.horizontal, x, w, picture.size.width(), g.insideLeft),
-                    coordinate(anchor.vertical, y, h, picture.size.height(), true)), picture.size};
+    return {QPointF(coordinate(horizontal, x, w, size.width(), g.insideLeft),
+                    coordinate(vertical, y, h, size.height(), true)), size};
 }
 
 QRectF wrapBounds(const PlacedPicture &placed)
@@ -115,9 +119,14 @@ QRectF wrapBounds(const PlacedPicture &placed)
     return PictureGeometry::bounds(placed.rect, placed.picture->rotation).marginsAdded(anchor.distance + anchor.effectExtent);
 }
 
-QList<QRectF> clearSpans(const QRectF &band, int page, const QList<PlacedPicture> &pictures)
+QList<QRectF> clearSpans(const QRectF &band, int page, const QList<PlacedPicture> &pictures,
+                        const QList<WrapBox> &boxes)
 {
     QList<Span> blocked;
+    for (const auto &box : boxes) {
+        if (box.page == page && box.bounds.intersects(band))
+            blocked.append({box.bounds.left(), box.bounds.right()});
+    }
     for (const auto &placed : pictures) {
         const auto &anchor = *placed.picture->anchor;
         if (placed.page != page || placed.picture->hidden || anchor.wrap == PictureWrap::None)

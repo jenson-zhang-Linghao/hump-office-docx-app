@@ -13,6 +13,8 @@ struct Styles;
 
 using ImageLoader = std::function<DrawingImage(const QString &)>;
 PictureRef readPicture(const QDomElement &drawing, const Styles &styles);
+PictureRef readLegacyPicturePreview(const QDomElement &container, const Styles &styles);
+PictureRef readPictureRun(const QDomElement &run, const Styles &styles, bool *legacyPreview = nullptr);
 
 class PictureWriter
 {
@@ -30,7 +32,7 @@ private:
     bool openRelationships();
     void assignRevisionIds(const QDomElement &root);
     void removeUnusedImages(const QDomDocument &result);
-    QString storeImage(const QImage &image);
+    QString storeImage(const DrawingImage &image);
     DocxPackage &m_parts;
     QString m_base;
     QString m_relationshipPart;

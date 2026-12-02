@@ -164,6 +164,12 @@ void PagedEditor::load(DocxFile &file)
     m_layout.setSections(model.sections);
     m_layout.setTables(file.tables());
     m_layout.setNumbering(model.numbering);
+    if (hasReferenceGroup(Reference::Group::Contents)) {
+        m_document.setUndoRedoEnabled(false);
+        refreshReferenceValues(true, true);
+        m_document.setUndoRedoEnabled(true);
+        m_document.setModified(false);
+    }
     m_cursor = QTextCursor(&m_document);
     m_selecting = false;
     m_pictureDrag.reset();

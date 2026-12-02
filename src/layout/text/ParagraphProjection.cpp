@@ -5,6 +5,8 @@
 #include "editor/qt/DocumentBlock.h"
 #include "editor/qt/PictureObject.h"
 #include "layout/table/TableLayout.h"
+#include "model/reference/References.h"
+#include "layout/text/WordFont.h"
 
 #include <QFontDatabase>
 #include <QPaintDevice>
@@ -70,18 +72,6 @@ struct MixedSpacing
     bool letters;
     bool numbers;
 };
-
-QTextCharFormat eastAsianFormat(QTextCharFormat format)
-{
-    const auto family = format.stringProperty(DocumentBlock::EastAsianFont);
-    if (!family.isEmpty()) {
-        auto families = format.fontFamilies().toStringList();
-        families.removeAll(family);
-        families.prepend(family);
-        format.setFontFamilies(families);
-    }
-    return format;
-}
 
 bool isSameParagraphStyle(const QTextBlock &left, const QTextBlock &right)
 {
@@ -182,6 +172,7 @@ bool DocumentLayout::needsSectionProjection(const QTextBlock &block) const
     const auto format = block.blockFormat();
     if (!protectedBlock && (format.boolProperty(DocumentBlock::ContextualSpacing)
                            || format.intProperty(DocumentBlock::FirstLineChars) != 0
+                           || format.boolProperty(Reference::TabLeader)
                            || (usesAutomaticLineHeight(format)
                                && (defaultWordLineHeight(block) > 0 || usesEastAsianLineHeight(block)))))
         return true;
@@ -190,7 +181,8 @@ bool DocumentLayout::needsSectionProjection(const QTextBlock &block) const
     for (auto piece = block.begin(); !piece.atEnd(); ++piece) {
         const auto fragment = piece.fragment();
         const auto font = fragment.charFormat();
-        if (PictureObject::fromFormat(font) || font.isAnchor() || font.hasProperty(RevisionMark::Property)
+        if (font.hasProperty(QTextFormat::FontStretch) || PictureObject::fromFormat(font)
+            || font.isAnchor() || font.hasProperty(RevisionMark::Property)
             || font.hasProperty(DocumentBlock::CommentIds) || font.property(DocumentBlock::Highlight).value<QColor>().isValid()
             || font.intProperty(InlineTypography::Kind) != 0)
             return true;
@@ -198,6 +190,8 @@ bool DocumentLayout::needsSectionProjection(const QTextBlock &block) const
             continue;
         const auto text = fragment.text();
         const auto families = font.fontFamilies().toStringList();
+        if (WordFont::isSong(families.value(0)))
+            return true;
         const auto eastAsianFont = font.stringProperty(DocumentBlock::EastAsianFont);
         const bool separateFonts = !eastAsianFont.isEmpty() && families.value(0) != eastAsianFont;
         for (int offset = 0; offset < text.size();) {
@@ -212,11 +206,36 @@ bool DocumentLayout::needsSectionProjection(const QTextBlock &block) const
     return false;
 }
 
-QTextBlockFormat DocumentLayout::displayBlockFormat(const QTextBlock &block) const
+QTextBlockFormat DocumentLayout::displayBlockFormat(const QTextBlock &block, qreal bodyWidth) const
 {
     auto format = block.blockFormat();
+    if (block.length() == 2 && format.lineHeightType() == QTextBlockFormat::ProportionalHeight) {
+        const auto run = block.begin().fragment().charFormat();
+        if (run.boolProperty(DocumentBlock::EmbeddedObjectPreview)) {
+            if (const auto picture = PictureObject::fromFormat(run); picture && !picture->anchor) {
+                // Text leading should not multiply the height of a standalone embedded preview.
+                format.setLineHeight(100, QTextBlockFormat::ProportionalHeight);
+            }
+        }
+    }
     if (!DocumentBlock::isProtected(block) && usesAutomaticLineHeight(format)) {
-        const auto height = defaultWordLineHeight(block);
+        auto height = defaultWordLineHeight(block);
+        if (height <= 0) {
+            for (auto piece = block.begin(); !piece.atEnd(); ++piece) {
+                const auto fragment = piece.fragment();
+                const auto run = fragment.charFormat();
+                const auto text = fragment.text();
+                if (QStringView(text).trimmed().isEmpty())
+                    continue;
+                const auto songHeight = WordFont::songLineHeight(run, text, m_body.defaultFont(), m_device.logicalDpiY());
+                if (run.objectType() != QTextFormat::NoObject || run.intProperty(InlineTypography::Kind) != 0
+                    || songHeight <= 0 || (height > 0 && height != songHeight)) {
+                    height = 0;
+                    break;
+                }
+                height = songHeight;
+            }
+        }
         if (height > 0) {
             format.setLineHeight(format.lineHeight(height), QTextBlockFormat::FixedHeight);
         } else if (usesEastAsianLineHeight(block)) {
@@ -244,6 +263,18 @@ QTextBlockFormat DocumentLayout::displayBlockFormat(const QTextBlock &block) con
         const qreal em = font.pixelSize() > 0 ? font.pixelSize() : font.pointSizeF() * m_device.logicalDpiY() / 72;
         format.setTextIndent(em * characters / 100);
     }
+    if (bodyWidth > 0 && format.boolProperty(Reference::ContentsEntry)) {
+        const qreal right = bodyWidth - qMax(0.0, format.rightMargin()) - 1;
+        const qreal origin = format.leftMargin() + format.textIndent();
+        auto tabs = format.tabPositions();
+        for (auto &tab : tabs) {
+            // DOCX measures from the text area, Qt from the start of the line.
+            tab.position = qMax(1.0, qMin(tab.position, right) - origin);
+        }
+        format.setTabPositions(tabs);
+        if (format.alignment() == Qt::AlignJustify)
+            format.setAlignment(Qt::AlignLeft);
+    }
     return format;
 }
 
@@ -268,9 +299,16 @@ void DocumentLayout::appendProjectedText(QTextCursor &cursor, const QTextBlock &
     } else if (block.length() == 1 && !blockFormat.boolProperty(DocumentBlock::TableSeparator)) {
         const auto preceding = block.previous();
         const auto *table = preceding.isValid() ? QTextCursor(preceding).currentTable() : nullptr;
-        if (table && table->lastPosition() + 1 == block.position()) {
-            // Qt places a truly empty block on the table border. Reserve a
-            // line in the projection without adding text to the document.
+        const auto following = block.next();
+        const auto tableIndex = following.isValid() ? following.blockFormat().property(DocumentBlock::TableIndex) : QVariant();
+        const auto *nextTable = following.isValid() ? QTextCursor(following).currentTable() : nullptr;
+        const bool beforeInlineTable = nextTable && nextTable != table
+            && nextTable->firstPosition() == following.position() && !nextTable->format().hasProperty(TableFloatingPlacement);
+        const bool beforeInlinePreview = tableIndex.isValid() && tableIndex.toInt() >= 0
+            && tableIndex.toInt() < m_tables.size() && !m_tables.at(tableIndex.toInt()).placement;
+        if (beforeInlineTable || beforeInlinePreview || (table && table->lastPosition() + 1 == block.position())) {
+            // Qt can collapse a truly empty block next to a table into its
+            // border. Keep that line in the projection.
             mapping.insertions.append({0, 0});
             cursor.insertText(QString(QChar(0x2060)), block.charFormat());
         }
@@ -280,7 +318,7 @@ void DocumentLayout::appendProjectedText(QTextCursor &cursor, const QTextBlock &
         const auto fragment = piece.fragment();
         auto format = fragment.charFormat();
         displayRevision(format);
-        if (format.isAnchor()) {
+        if (format.isAnchor() && !blockFormat.boolProperty(Reference::ContentsEntry)) {
             if (format.foreground().style() == Qt::NoBrush)
                 format.setForeground(QColor(5, 99, 193));
             if (!format.hasProperty(QTextFormat::TextUnderlineStyle))
@@ -323,9 +361,10 @@ void DocumentLayout::appendProjectedText(QTextCursor &cursor, const QTextBlock &
             cursor.insertText(text, source);
             continue;
         }
-        const auto format = TableLayout::fitCellGlyphs(source, text, cellWidth, defaultFont, m_device);
-        auto east = eastAsianFormat(source);
-        east = east == source ? format : TableLayout::fitCellGlyphs(east, text, cellWidth, defaultFont, m_device);
+        const auto display = WordFont::displayFormat(source);
+        const auto format = TableLayout::fitCellGlyphs(display, text, cellWidth, defaultFont, m_device);
+        auto east = WordFont::displayFormat(source, true);
+        east = east == display ? format : TableLayout::fitCellGlyphs(east, text, cellWidth, defaultFont, m_device);
         const bool separateFonts = east != format;
         int start = 0;
         bool eastAsianRun = false;

@@ -27,6 +27,8 @@ class QTextLine;
 
 class DocumentLayout final : public QObject
 {
+    struct FloatingTablePreview;
+
 public:
     struct CellHighlight
     {
@@ -60,6 +62,16 @@ public:
         QPen pen;
     };
 
+    struct PlacedTable
+    {
+        std::shared_ptr<const FloatingTablePreview> preview;
+        QRectF rect;
+        int position;
+        int page;
+
+        QPointF origin() const;
+    };
+
     struct Page
     {
         QSizeF paper;
@@ -77,6 +89,7 @@ public:
         QList<TableStroke> tablePageBorders;
         bool hasTableContinuation = false;
         QList<QLineF> tableGuides;
+        QList<PlacedTable> floatingTables;
 
         bool hasBody() const { return group >= 0; }
     };
@@ -133,7 +146,7 @@ public:
     CursorLocation locateInlinePicture(int position) const;
     QList<Line> linesForParagraph(int position) const;
     qreal cellContentWidth(int position) const;
-    QTextBlockFormat displayBlockFormat(const QTextBlock &block) const;
+    QTextBlockFormat displayBlockFormat(const QTextBlock &block, qreal bodyWidth = 0) const;
     void showCellSelection(const QList<CellHighlight> &ranges, const QBrush &background) const;
     int positionAt(int index, QPointF point, int fallback) const;
     int verticalPosition(int position, int direction, qreal column, bool byPage = false) const;
@@ -165,6 +178,7 @@ private:
         bool hasFloatingPictures = false;
         bool affectedByPictureWrap = false;
         bool canPaintLines = false;
+        std::shared_ptr<const FloatingTablePreview> floatingTable;
 
         int projectedPosition() const { return table ? table->firstPosition() : projectedBlock.position() + projectedBlockOffset; }
         int projectedOffset(int offset) const;
@@ -222,8 +236,10 @@ private:
         QList<TablePages> indexedTablePages;
         mutable QHash<int, TablePageDecoration> tableDecorations;
         QSizeF availableSize;
+        bool hasTabLeaders = false;
         bool hasFloatingPictures = false;
         bool hasWrappingPictures = false;
+        bool hasFloatingTables = false;
         struct WrappedParagraph
         {
             PositionMapping *paragraph;
@@ -245,6 +261,16 @@ private:
         void invalidateLinesFrom(int page);
         int project(int position) const;
         int sourcePosition(int position) const;
+    };
+
+    struct FloatingTablePreview
+    {
+        LayoutGroup content;
+        QRectF frame;
+        Table::Placement placement;
+        qreal leadingCellMargin = 0;
+
+        bool editable() const { return !content.paragraphs.empty(); }
     };
 
     QTextDocument &m_body;
@@ -344,6 +370,8 @@ private:
     PositionMapping appendProjectedParagraph(QTextCursor &cursor, const QTextBlock &block,
                                               const QTextBlockFormat &format, QSizeF bodySize, qreal cellWidth = 0) const;
     void createSectionLayout(const PageSection &section, LayoutGroup &group) const;
+    QTextTable *appendLayoutTable(QTextCursor &cursor, const QTextTable &source, LayoutGroup &group,
+                                  qreal width, qreal em, int sourceOrigin = 0) const;
     void updateProjectedCellHeight(const QTextBlock &source, const QTextCursor &projected) const;
     struct ProjectionUpdate
     {
@@ -368,8 +396,17 @@ private:
     void placeTablePageBorders(LayoutGroup &group, const QTextDocument &document, qreal height) const;
     TablePageDecoration tablePageDecoration(const Page &page, const LayoutGroup &group) const;
     void placeTableHandles(LayoutGroup &group, const QTextDocument &document, int pageCount, qreal pageHeight) const;
+    std::shared_ptr<const FloatingTablePreview> createFloatingTable(const Table &table, const QTextDocument &parent,
+                                                                    QSizeF available) const;
+    std::shared_ptr<const FloatingTablePreview> createFloatingTable(const QTextTable &table, const QTextDocument &parent,
+                                                                    QSizeF available, qreal em) const;
+    static QRectF floatingTableRect(const FloatingTablePreview &preview, const QRectF &paper, const QRectF &body,
+                                    qreal anchor, bool insideLeft);
+    void placeFloatingTables(const LayoutGroup &group, const QTextDocument &document) const;
+    const PlacedTable *floatingTableAt(int position) const;
+    static void appendTableHandle(Page &page, int position, QPointF topLeft);
     Line describeLine(const LayoutGroup &group, const QTextBlock &block, const QTextLine &line,
-                      const QPointF &blockOrigin) const;
+                      const QPointF &blockOrigin, const PlacedTable *floating = nullptr) const;
     std::unique_ptr<QTextDocument> createBandLayout(const PageSection &section, const Story &band,
                                                     qint64 number, int sectionPages, int totalPages) const;
     QMarginsF bodyMargins(const PageSection &section) const;

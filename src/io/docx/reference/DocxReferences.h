@@ -17,6 +17,7 @@ struct InlineReference
     QDomElement last;
 };
 std::optional<InlineReference> inlineReference(const QDomElement &first);
+QString hyperlinkFieldTarget(QStringView instruction);
 
 struct ReferenceSection
 {
@@ -25,6 +26,7 @@ struct ReferenceSection
     QDomElement last;
 };
 std::optional<ReferenceSection> referenceSection(const QDomElement &first, const Styles &styles);
+QDomElement contentsControl(const QDomElement &element, const Styles &styles);
 void appendFieldStart(QDomDocument &xml, QDomElement paragraph, const QString &instruction);
 void appendFieldEnd(QDomDocument &xml, QDomElement paragraph);
 

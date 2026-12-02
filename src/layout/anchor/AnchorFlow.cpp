@@ -33,7 +33,8 @@ public:
 namespace AnchorFlow {
 
 QList<Insertion> reflow(const QTextBlock &block, const QRectF &origin, const QRectF &body, qreal pageHeight,
-                        const QList<PlacedPicture> &pictures, const QPaintDevice &device)
+                        const QList<PlacedPicture> &pictures, const QList<AnchorLayout::WrapBox> &boxes,
+                        const QPaintDevice &device)
 {
     auto text = block.text();
     if (text.isEmpty() || block.textDirection() == Qt::RightToLeft || block.textList())
@@ -84,7 +85,7 @@ QList<Insertion> reflow(const QTextBlock &block, const QRectF &origin, const QRe
         firstBand = false;
         const QRectF band(x, y, qMax(1.0, right - x), height);
         const int page = qFloor(qMax(0.0, y) / pageHeight);
-        auto clear = AnchorLayout::clearSpans(band, page, pictures);
+        auto clear = AnchorLayout::clearSpans(band, page, pictures, boxes);
         clear.removeIf([&](const QRectF &span) { return span.width() + 0.01 < qMin(minimumSpan, band.width()); });
         if (clear.isEmpty()) {
             const qreal limit = qFloor(qMax(0.0, y) / pageHeight) * pageHeight + body.bottom();
@@ -93,6 +94,10 @@ QList<Insertion> reflow(const QTextBlock &block, const QRectF &origin, const QRe
                 const auto box = AnchorLayout::wrapBounds(placed);
                 if (placed.page == page && box.top() < band.bottom() && box.bottom() > y)
                     bottom = qMax(bottom, box.bottom());
+            }
+            for (const auto &box : boxes) {
+                if (box.page == page && box.bounds.intersects(band))
+                    bottom = qMax(bottom, box.bounds.bottom());
             }
             const auto skip = qMax(step, qMin(bottom, limit) - y);
             if (fixedHeight) {

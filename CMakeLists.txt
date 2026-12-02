@@ -1,8 +1,9 @@
 cmake_minimum_required(VERSION 3.21)
-project(HumpWord VERSION 0.1.0 LANGUAGES CXX)
+project(HumpWord VERSION 0.2.0 LANGUAGES CXX)
 
 find_package(Qt6 6.5 REQUIRED COMPONENTS Concurrent Gui PrintSupport Widgets Xml)
 find_package(LibArchive QUIET)
+find_package(ZLIB REQUIRED)
 
 set(QT_I18N_SOURCE_LANGUAGE zh-Hans)
 qt_standard_project_setup()
@@ -38,14 +39,23 @@ add_library(humpk_word_core STATIC
     src/model/style/GalleryStyles.cpp
     src/model/style/Numbering.cpp
     src/layout/text/ParagraphProjection.cpp
+    src/layout/text/WordFont.cpp
     src/layout/text/SectionLayout.cpp
     src/model/document/PageSection.cpp
+    src/io/doc/CompoundFile.cpp
+    src/io/doc/BinaryWord.cpp
+    src/io/doc/DocFormatting.cpp
+    src/io/doc/DocTable.cpp
+    src/io/doc/DocPictures.cpp
+    src/io/doc/DocImport.cpp
     src/io/docx/DocxFile.cpp
     src/io/docx/DocxParagraph.cpp
     src/io/docx/reference/DocxReferences.cpp
     src/io/docx/DocxSourceIndex.cpp
     src/io/docx/DocxXml.cpp
     src/io/docx/drawing/DocxPicture.cpp
+    src/io/docx/drawing/MetafilePreview.cpp
+    src/io/docx/drawing/EmfPlusRaster.cpp
     src/io/docx/drawing/PictureAppearanceXml.cpp
     src/io/docx/drawing/DocxShape.cpp
     src/io/docx/drawing/AnchorXml.cpp
@@ -57,7 +67,7 @@ add_library(humpk_word_core STATIC
 )
 target_compile_features(humpk_word_core PUBLIC cxx_std_20)
 target_include_directories(humpk_word_core PUBLIC src)
-target_link_libraries(humpk_word_core PUBLIC Qt6::Gui PRIVATE Qt6::Xml)
+target_link_libraries(humpk_word_core PUBLIC Qt6::Gui PRIVATE Qt6::Xml ZLIB::ZLIB)
 
 add_library(humpk_word_widgets STATIC
     src/editor/Editor.cpp
@@ -118,6 +128,7 @@ add_library(humpk_word_widgets STATIC
 target_link_libraries(humpk_word_widgets PUBLIC humpk_word_core Qt6::Widgets PRIVATE Qt6::Concurrent Qt6::PrintSupport)
 
 qt_add_executable(HumpWord WIN32 MACOSX_BUNDLE src/main.cpp)
+target_compile_definitions(HumpWord PRIVATE HUMPWORD_VERSION="${PROJECT_VERSION}")
 qt_add_resources(HumpWord app_brand
     PREFIX "/app"
     BASE "${CMAKE_CURRENT_SOURCE_DIR}/resources/app"

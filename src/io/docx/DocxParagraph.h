@@ -66,7 +66,7 @@ QList<Run> readDisplayRuns(const QDomElement &paragraph, const Styles &styles,
                           const QTextCharFormat &textFormat, const QDomElement &leadingPageBreak = {});
 QList<Run> readEditableRuns(const QDomElement &paragraph, const Styles &styles,
                             const QTextCharFormat &format, QList<RunSource> &sources,
-                            const QDomElement &leadingPageBreak = {});
+                            const QDomElement &leadingPageBreak = {}, bool contentsResult = false);
 QDomElement writeParagraph(QDomDocument &xml, const Paragraph &paragraph, const BlockSource *source,
                            bool keepAttributes, const QList<RunSource> &runs, PictureWriter &pictures,
                            const QTextBlockFormat &paragraphDefaults = {});

@@ -9,6 +9,7 @@
 
 #include <QBuffer>
 #include <QDir>
+#include <QRegularExpression>
 #include <QUrl>
 #include <QtMath>
 
@@ -24,6 +25,9 @@ constexpr auto PackageRelsNs = u"http://schemas.openxmlformats.org/package/2006/
 constexpr auto WordDrawing = u"wordprocessingDrawing";
 constexpr auto Drawing = u"main";
 constexpr auto PictureDrawing = u"picture";
+constexpr auto VmlNs = u"urn:schemas-microsoft-com:vml";
+constexpr auto OfficeVmlNs = u"urn:schemas-microsoft-com:office:office";
+constexpr auto CompatibilityNs = u"http://schemas.openxmlformats.org/markup-compatibility/2006";
 
 QString drawingNamespace(QStringView name, bool strict)
 {
@@ -88,20 +92,126 @@ void setTransform(QDomElement &transform, const Picture &picture)
         transform.removeAttribute(u"flipV"_s);
 }
 
-QString embedId(const QDomElement &blip)
+QString relationshipValue(const QDomElement &element, QStringView key)
 {
-    const auto attrs = blip.attributes();
+    const auto attrs = element.attributes();
     for (int i = 0; i < attrs.count(); ++i) {
         const auto attribute = attrs.item(i).toAttr();
         const auto name = attribute.nodeName();
         const auto prefix = prefixOf(name);
-        if (localName(name) != u"embed" || prefix.isEmpty())
+        if (localName(name) != key || prefix.isEmpty())
             continue;
-        const auto ns = resolveNamespace(blip, prefix);
+        const auto ns = resolveNamespace(element, prefix);
         if (ns == relationshipNamespace(false) || ns == relationshipNamespace(true))
             return attribute.value();
     }
     return {};
+}
+
+qreal vmlLength(const QString &value)
+{
+    static const QRegularExpression pattern(uR"(^\s*(\d+(?:\.\d+)?)\s*(pt|px|in|cm|mm)?\s*$)"_s,
+                                            QRegularExpression::CaseInsensitiveOption);
+    const auto match = pattern.match(value);
+    const auto unit = match.captured(2).toLower();
+    bool valid = false;
+    const qreal length = match.captured(1).toDouble(&valid);
+    if (!valid)
+        return 0;
+    if (unit == u"pt") return length * 96 / 72;
+    if (unit == u"in") return length * 96;
+    if (unit == u"cm") return length * 96 / 2.54;
+    if (unit == u"mm") return length * 96 / 25.4;
+    return length;
+}
+
+bool isCompatibility(const QDomElement &element, QStringView name)
+{
+    return localName(element.tagName()) == name && elementNamespace(element) == CompatibilityNs;
+}
+
+bool editableLegacyPreview(const QDomElement &element)
+{
+    if (!isWord(element, u"object") && !isWord(element, u"pict"))
+        return false;
+    QDomElement shape;
+    for (auto node = element.firstChildElement(); !node.isNull(); node = node.nextSiblingElement()) {
+        const auto ns = elementNamespace(node);
+        const auto name = localName(node.tagName());
+        if ((ns == VmlNs && name == u"shapetype") || (ns == OfficeVmlNs && name == u"OLEObject"))
+            continue;
+        if (ns != VmlNs || (name != u"shape" && name != u"rect") || !shape.isNull())
+            return false;
+        shape = node;
+    }
+    static const QRegularExpression floating(uR"((?:^|;)\s*position\s*:\s*absolute)"_s,
+                                              QRegularExpression::CaseInsensitiveOption);
+    if (shape.isNull() || floating.match(shape.attribute(u"style"_s)).hasMatch())
+        return false;
+    int previews = 0;
+    for (auto node = shape.firstChildElement(); !node.isNull(); node = node.nextSiblingElement()) {
+        if (elementNamespace(node) != VmlNs)
+            continue;
+        const auto name = localName(node.tagName());
+        if (name == u"textbox")
+            return false;
+        if (name == u"imagedata")
+            ++previews;
+    }
+    return previews == 1;
+}
+
+struct PictureSource
+{
+    QDomElement drawing;
+    QDomElement legacy;
+};
+
+PictureSource pictureSource(const QDomElement &run)
+{
+    QDomElement payload;
+    for (auto item = run.firstChildElement(); !item.isNull(); item = item.nextSiblingElement()) {
+        if (isWord(item, u"rPr") || isWord(item, u"lastRenderedPageBreak"))
+            continue;
+        if (!payload.isNull())
+            return {};
+        payload = item;
+    }
+    if (isWord(payload, u"drawing"))
+        return {payload, {}};
+    if (editableLegacyPreview(payload))
+        return {{}, payload};
+    if (!isCompatibility(payload, u"AlternateContent"))
+        return {};
+    const auto choice = payload.firstChildElement();
+    const auto fallback = choice.nextSiblingElement();
+    if (!isCompatibility(choice, u"Choice") || !isCompatibility(fallback, u"Fallback")
+        || !fallback.nextSiblingElement().isNull())
+        return {};
+    const auto drawing = choice.firstChildElement();
+    const auto legacy = fallback.firstChildElement();
+    if (!isWord(drawing, u"drawing") || !drawing.nextSiblingElement().isNull()
+        || !editableLegacyPreview(legacy) || !legacy.nextSiblingElement().isNull())
+        return {};
+    return {drawing, legacy};
+}
+
+QDomElement importPictureRun(QDomDocument &xml, const QDomElement &source)
+{
+    auto run = xml.importNode(source, true).toElement();
+    const auto root = source.ownerDocument().documentElement();
+    // A moved picture can leave the paragraph that declared the source XML prefixes.
+    for (auto parent = source.parentNode().toElement(); !parent.isNull() && parent != root;
+         parent = parent.parentNode().toElement()) {
+        const auto attrs = parent.attributes();
+        for (int i = 0; i < attrs.count(); ++i) {
+            const auto attr = attrs.item(i).toAttr();
+            const auto name = attr.nodeName();
+            if ((name == u"xmlns" || name.startsWith(u"xmlns:")) && !run.hasAttribute(name))
+                run.setAttribute(name, attr.value());
+        }
+    }
+    return run;
 }
 
 QDomElement add(QDomDocument &xml, QDomElement parent, const QString &name,
@@ -157,7 +267,7 @@ PictureRef readPicture(const QDomElement &drawing, const Styles &styles)
         locks = drawingChild(findDrawingChild(wordShape, u"cNvSpPr", WordShapeNs), u"spLocks", Drawing);
     } else {
         const auto fill = drawingChild(picture, u"blipFill", PictureDrawing);
-        const auto id = embedId(drawingChild(fill, u"blip", Drawing));
+        const auto id = relationshipValue(drawingChild(fill, u"blip", Drawing), u"embed");
         if (id.isEmpty() || !styles.loadImage)
             return {};
         result.image = styles.loadImage(id);
@@ -193,10 +303,69 @@ PictureRef readPicture(const QDomElement &drawing, const Styles &styles)
     return std::make_shared<const Picture>(std::move(result));
 }
 
+PictureRef readLegacyPicturePreview(const QDomElement &container, const Styles &styles)
+{
+    if ((!isWord(container, u"object") && !isWord(container, u"pict")) || !styles.loadImage)
+        return {};
+    for (auto shape = container.firstChildElement(); !shape.isNull(); shape = shape.nextSiblingElement()) {
+        if (elementNamespace(shape) != VmlNs)
+            continue;
+        for (auto item = shape.firstChildElement(); !item.isNull(); item = item.nextSiblingElement()) {
+            if (elementNamespace(item) != VmlNs || localName(item.tagName()) != u"imagedata")
+                continue;
+            const auto id = relationshipValue(item, u"id");
+            if (id.isEmpty())
+                continue;
+            auto image = styles.loadImage(id);
+            if (image.isNull())
+                continue;
+
+            qreal width = 0;
+            qreal height = 0;
+            for (const auto &rule : shape.attribute(u"style"_s).split(u';', Qt::SkipEmptyParts)) {
+                const auto colon = rule.indexOf(u':');
+                if (colon < 0)
+                    continue;
+                const auto key = QStringView(rule).first(colon).trimmed();
+                if (key.compare(u"width", Qt::CaseInsensitive) == 0)
+                    width = vmlLength(rule.mid(colon + 1));
+                else if (key.compare(u"height", Qt::CaseInsensitive) == 0)
+                    height = vmlLength(rule.mid(colon + 1));
+            }
+            if (width <= 0)
+                width = integer(container, u"dxaOrig", 0) * Twip;
+            if (height <= 0)
+                height = integer(container, u"dyaOrig", 0) * Twip;
+            const auto intrinsic = image.size();
+            if (width <= 0 && height <= 0) {
+                width = intrinsic.width();
+                height = intrinsic.height();
+            } else if (width <= 0) {
+                width = height * intrinsic.width() / intrinsic.height();
+            } else if (height <= 0) {
+                height = width * intrinsic.height() / intrinsic.width();
+            }
+            Picture preview;
+            preview.image = std::move(image);
+            preview.size = QSizeF(width, height);
+            return std::make_shared<const Picture>(std::move(preview));
+        }
+    }
+    return {};
+}
+
+PictureRef readPictureRun(const QDomElement &run, const Styles &styles, bool *legacyPreview)
+{
+    const auto source = pictureSource(run);
+    if (legacyPreview)
+        *legacyPreview = !source.legacy.isNull();
+    return source.drawing.isNull() ? readLegacyPicturePreview(source.legacy, styles) : readPicture(source.drawing, styles);
+}
+
 static QDomElement rewritePlacement(QDomDocument &xml, const QDomElement &sourceRun, const Picture &picture)
 {
-    auto run = xml.importNode(sourceRun, true).toElement();
-    auto drawing = child(run, u"drawing");
+    auto run = importPictureRun(xml, sourceRun);
+    auto drawing = pictureSource(run).drawing;
     auto original = drawingChild(drawing, u"anchor", WordDrawing);
     if (original.isNull())
         original = drawingChild(drawing, u"inline", WordDrawing);
@@ -235,9 +404,31 @@ static QDomElement rewritePlacement(QDomDocument &xml, const QDomElement &source
 
 QDomElement PictureWriter::rewrite(QDomDocument &xml, const QDomElement &sourceRun, const Picture &before, const Picture &picture)
 {
-    auto run = before.anchor == picture.anchor ? xml.importNode(sourceRun, true).toElement()
+    const auto original = pictureSource(sourceRun);
+    if (original.drawing.isNull() && !original.legacy.isNull()) {
+        const auto edited = drawing(xml, picture);
+        if (edited.isNull())
+            return {};
+        auto run = importPictureRun(xml, sourceRun);
+        auto legacy = pictureSource(run).legacy;
+        if (legacy.isNull())
+            return {};
+        // DrawingML carries the editable preview. Retain the original object and its relationships in the fallback.
+        auto alternate = xml.createElementNS(QString(CompatibilityNs), u"mc:AlternateContent"_s);
+        auto choice = xml.createElementNS(QString(CompatibilityNs), u"mc:Choice"_s);
+        choice.setAttribute(u"xmlns:wp"_s, drawingNamespace(WordDrawing, m_strict));
+        choice.setAttribute(u"Requires"_s, u"wp"_s);
+        choice.appendChild(edited);
+        alternate.appendChild(choice);
+        auto fallback = xml.createElementNS(QString(CompatibilityNs), u"mc:Fallback"_s);
+        run.replaceChild(alternate, legacy);
+        fallback.appendChild(legacy);
+        alternate.appendChild(fallback);
+        return run;
+    }
+    auto run = before.anchor == picture.anchor ? importPictureRun(xml, sourceRun)
                                                : rewritePlacement(xml, sourceRun, picture);
-    auto container = drawingChild(child(run, u"drawing"), picture.anchor ? u"anchor" : u"inline", WordDrawing);
+    auto container = drawingChild(pictureSource(run).drawing, picture.anchor ? u"anchor" : u"inline", WordDrawing);
     const auto data = graphicData(container);
     const bool isShape = picture.shape.has_value();
     auto node = isShape ? findDrawingChild(data, u"wsp", WordShapeNs) : drawingChild(data, u"pic", PictureDrawing);
@@ -337,10 +528,10 @@ QDomElement PictureWriter::rewrite(QDomDocument &xml, const QDomElement &sourceR
         auto fill = drawingChild(node, u"blipFill", PictureDrawing);
         if (before.image != picture.image) {
             auto blip = drawingChild(fill, u"blip", Drawing);
-            const auto oldId = embedId(blip);
+            const auto oldId = relationshipValue(blip, u"embed");
             if (oldId.isEmpty())
                 return {};
-            const auto id = storeImage(picture.image.pixels());
+            const auto id = storeImage(picture.image);
             if (id.isEmpty())
                 return {};
             const auto rel = relationshipNamespace(strict);
@@ -439,7 +630,7 @@ QDomElement PictureWriter::hyperlink(QDomDocument &xml, const QString &target)
     return link;
 }
 
-QString PictureWriter::storeImage(const QImage &image)
+QString PictureWriter::storeImage(const DrawingImage &image)
 {
     if (!openRelationships())
         return {};
@@ -448,10 +639,19 @@ QString PictureWriter::storeImage(const QImage &image)
         return {};
     }
 
-    QByteArray bytes;
-    QBuffer buffer(&bytes);
-    if (!buffer.open(QIODevice::WriteOnly) || !image.save(&buffer, "PNG")) {
-        m_error = u"无法将图片写入 DOCX。"_s;
+    auto extension = image.metafileExtension();
+    auto contentType = u"image/x-"_s + extension;
+    auto bytes = image.metafileBytes();
+    if (extension.isEmpty()) {
+        extension = u"png"_s;
+        contentType = u"image/png"_s;
+        QBuffer buffer(&bytes);
+        if (!buffer.open(QIODevice::WriteOnly) || !image.pixels().save(&buffer, "PNG")) {
+            m_error = u"无法将图片写入 DOCX。"_s;
+            return {};
+        }
+    } else if (bytes.isEmpty()) {
+        m_error = u"无法读取原始矢量图片。"_s;
         return {};
     }
 
@@ -460,7 +660,7 @@ QString PictureWriter::storeImage(const QImage &image)
     bool used;
     do {
         const auto suffix = QString::number(m_nextMedia++);
-        target = u"media/humpk-picture-"_s + suffix + u".png"_s;
+        target = u"media/humpk-picture-"_s + suffix + u'.' + extension;
         id = u"rIdHumpkPicture"_s + suffix;
         used = m_parts.contains(m_base + target);
         const auto root = m_relationships.documentElement();
@@ -474,7 +674,7 @@ QString PictureWriter::storeImage(const QImage &image)
     rel.setAttribute(u"Target"_s, target);
     auto type = addPackageElement(m_contentTypes, u"Override");
     type.setAttribute(u"PartName"_s, u'/' + m_base + target);
-    type.setAttribute(u"ContentType"_s, u"image/png"_s);
+    type.setAttribute(u"ContentType"_s, contentType);
     m_contentTypesChanged = true;
     m_changed = true;
     return id;
@@ -482,7 +682,7 @@ QString PictureWriter::storeImage(const QImage &image)
 
 QDomElement PictureWriter::drawing(QDomDocument &xml, const Picture &picture)
 {
-    const auto id = picture.shape ? QString() : storeImage(picture.image.pixels());
+    const auto id = picture.shape ? QString() : storeImage(picture.image);
     if (!picture.shape && id.isEmpty())
         return {};
     const auto wp = drawingNamespace(WordDrawing, m_strict);

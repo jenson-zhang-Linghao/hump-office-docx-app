@@ -19,6 +19,24 @@ static QTextLength tableLength(const QDomElement &element)
     return {};
 }
 
+static AnchorAxis tableAxis(const QDomElement &position, bool horizontal)
+{
+    const auto anchor = attr(position, horizontal ? u"horzAnchor" : u"vertAnchor");
+    const auto reference = anchor == u"page" ? AnchorReference::Page
+        : anchor == u"margin" ? AnchorReference::Margin
+        : horizontal ? AnchorReference::Column
+        : anchor == u"text" ? AnchorReference::Paragraph : AnchorReference::Margin;
+    const auto spec = attr(position, horizontal ? u"tblpXSpec" : u"tblpYSpec");
+    const auto alignment = spec == u"center" ? AnchorAlignment::Center
+        : spec == u"left" || spec == u"top" ? AnchorAlignment::Start
+        : spec == u"right" || spec == u"bottom" ? AnchorAlignment::End
+        : spec == u"inside" ? AnchorAlignment::Inside
+        : spec == u"outside" ? AnchorAlignment::Outside : AnchorAlignment::Offset;
+    const int saved = integer(position, horizontal ? u"tblpX" : u"tblpY", 0);
+    // Word stores the offset with one extra twip and uses 0 for an omitted position.
+    return {reference, alignment, qBound(0, saved - (saved > 0), 32766) * Twip};
+}
+
 static QDomElement tableEdge(const QDomElement &parent, QStringView edge)
 {
     if (edge == u"left" || edge == u"right") {
@@ -70,6 +88,19 @@ static Table readTable(const QDomElement &element, const Styles &styles, const Q
         : alignment == u"right" || alignment == u"end" ? Qt::AlignRight : Qt::AlignLeft);
     result.format.setWidth(tableLength(child(properties, u"tblW")));
     result.indent = tableLength(child(properties, u"tblInd"));
+    const auto position = child(properties, u"tblpPr");
+    if (position.hasAttributes()) {
+        const auto x = tableAxis(position, true);
+        const auto y = tableAxis(position, false);
+        if (x.reference != AnchorReference::Column || y.reference == AnchorReference::Paragraph
+            || x.offset || y.offset || x.alignment != AnchorAlignment::Offset || y.alignment != AnchorAlignment::Offset) {
+            const auto distance = [&](QStringView side) {
+                return qBound(0, integer(position, side, 0), 32767) * Twip;
+            };
+            result.placement = Table::Placement{x, y, {distance(u"leftFromText"), distance(u"topFromText"),
+                distance(u"rightFromText"), distance(u"bottomFromText")}};
+        }
+    }
 
     using CellIndex = QPair<int, qsizetype>;
     QHash<int, CellIndex> verticalMerges;
@@ -188,8 +219,8 @@ static Table readTable(const QDomElement &element, const Styles &styles, const Q
                 const int inherited = integer(tableEdge(tableMargins, edge), u"w", fallback);
                 return qBound(0, integer(tableEdge(margins, edge), u"w", inherited), 1440) * Twip;
             };
-            cell.format.setTopPadding(padding(u"top", 60));
-            cell.format.setBottomPadding(padding(u"bottom", 60));
+            cell.format.setTopPadding(padding(u"top", 0));
+            cell.format.setBottomPadding(padding(u"bottom", 0));
             cell.format.setLeftPadding(padding(u"left", 108));
             cell.format.setRightPadding(padding(u"right", 108));
             const std::array outer{
@@ -226,6 +257,9 @@ Table readTable(const QDomElement &element, const Styles &styles, const QString 
 
 bool isEditableTable(const QDomElement &element, const Table &table, const Styles &styles)
 {
+    const bool inBody = isWord(element.parentNode().toElement(), u"body");
+    if (table.placement && !inBody)
+        return false;
     const auto grid = tableGrid(table);
     if (!grid)
         return false;
@@ -236,7 +270,7 @@ bool isEditableTable(const QDomElement &element, const Table &table, const Style
         if (!isWord(row, u"tr") || rowIndex >= table.rows.size())
             return false;
         const auto &sourceRow = table.rows.at(rowIndex);
-        if (sourceRow.keepOnPage)
+        if (sourceRow.keepOnPage && (!inBody || sourceRow.heightRule != TableRowHeightRule::Auto))
             return false;
         const auto &gridRow = grid->at(rowIndex);
         qsizetype cellIndex = 0;

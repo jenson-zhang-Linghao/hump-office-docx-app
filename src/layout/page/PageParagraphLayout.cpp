@@ -159,7 +159,7 @@ bool DocumentLayout::updatePageParagraph(qsizetype index) const
         || block.textDirection() != edit->source.textDirection() || !supportsIndependentLayout(block)
         || isInRepeatingHeader(block))
         return false;
-    const auto format = displayBlockFormat(edit->source);
+    const auto format = displayBlockFormat(edit->source, group.availableSize.width());
     const auto projectedFormat = m_geometry.paragraph(format);
     if (projectedFormat.lineHeightType() != block.blockFormat().lineHeightType()
         || projectedFormat.lineHeight() != block.blockFormat().lineHeight())
@@ -217,7 +217,7 @@ void DocumentLayout::ensurePreedit() const
     const auto *mapping = committed ? &committed->mapping : group.mappingAt(position);
     const auto &page = m_pages.at(caret.page);
     const auto font = group.document(m_body).defaultFont();
-    if (mapping && mapping->projectedBlock.isValid()
+    if (mapping && !mapping->floatingTable && mapping->projectedBlock.isValid()
         && mapping->source == preedit.block.position() && !mapping->projectedBlockOffset
         && supportsIndependentLayout(mapping->projectedBlock) && !isInRepeatingHeader(mapping->projectedBlock)) {
         const auto &block = mapping->projectedBlock;
