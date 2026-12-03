@@ -84,6 +84,8 @@ static QDomElement createTable(QDomDocument &xml, const Table &table, const Tabl
                     setAttr(merge, u"val", u"restart"_s);
                 properties.appendChild(merge);
             }
+            if (cell.format.boolProperty(TableHideEndMark))
+                properties.appendChild(createWord(xml, u"hideMark"));
             if (properties.hasChildNodes())
                 cellNode.appendChild(properties);
             if (continuation)

@@ -18,6 +18,7 @@ struct PageSection
     bool mirrorMargins = false;
     qreal headerDistance = 48;
     qreal footerDistance = 48;
+    qreal lineGridPitch = 0;
     // Slots are default, first and even. Each slot inherits independently.
     std::array<std::shared_ptr<const Story>, 3> headers;
     std::array<std::shared_ptr<const Story>, 3> footers;

@@ -17,6 +17,8 @@ inline constexpr int SourceBlock = QTextFormat::UserProperty + 1;
 inline constexpr int SourceRun = QTextFormat::UserProperty + 3;
 inline constexpr int SourceTable = QTextFormat::UserProperty + 15;
 inline constexpr int DefaultWordFontMetrics = QTextFormat::UserProperty + 54;
+inline constexpr int CharacterSpacingControl = QTextFormat::UserProperty + 60;
+inline constexpr int LegacyPunctuationMetrics = QTextFormat::UserProperty + 62;
 
 QList<Table> populate(const Document &model, QTextDocument &document);
 Paragraph captureParagraph(const QTextBlock &block);

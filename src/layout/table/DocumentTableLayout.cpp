@@ -3,6 +3,7 @@
 #include "model/table/CellBorders.h"
 
 #include <QAbstractTextDocumentLayout>
+#include <QSet>
 #include <QTextLayout>
 #include <QtMath>
 #include <algorithm>
@@ -412,6 +413,97 @@ qreal tableRowTop(const QTextTable &table, int row, const QTextTableFormat &tabl
     return top;
 }
 
+struct TableFragmentEnd
+{
+    qreal bottom;
+    bool rowContinues;
+};
+
+TableFragmentEnd tableFragmentEnd(const QTextTable &table, int row, qreal top, qreal bottom,
+                                  const QAbstractTextDocumentLayout &layout, const QtTextGeometry &geometry)
+{
+    const qreal tablePadding = table.format().cellPadding();
+    qreal contentEnd = top;
+    qreal rowEnd = top;
+    bool continues = false;
+    for (int column = 0; column < table.columns();) {
+        const auto cell = table.cellAt(row, column);
+        column += cell.columnSpan();
+        if (cell.rowSpan() > 1)
+            return {bottom, false};
+        const auto cellFormat = cell.format().toTableCellFormat();
+        const qreal padding = cellFormat.hasProperty(QTextFormat::TableCellBottomPadding)
+            ? cellFormat.bottomPadding() : tablePadding;
+        const auto last = cell.lastCursorPosition().block();
+        rowEnd = qMax(rowEnd, layout.blockBoundingRect(last).bottom()
+            + geometry.documentLength(padding + cellFormat.bottomBorder() / 2));
+        for (auto it = cell.begin(); !it.atEnd(); ++it) {
+            if (it.currentFrame())
+                return {bottom, false};
+            const auto block = it.currentBlock();
+            if (!block.isValid())
+                continue;
+            const auto *text = block.layout();
+            const qreal origin = layout.blockBoundingRect(block).top();
+            int low = 0;
+            int high = text->lineCount();
+            // The layout position of each line includes any page breaks in its cell.
+            while (low < high) {
+                const int middle = low + (high - low) / 2;
+                if (origin + text->lineAt(middle).y() < bottom)
+                    low = middle + 1;
+                else
+                    high = middle;
+            }
+            continues |= low < text->lineCount();
+            if (low > 0) {
+                const auto line = text->lineAt(low - 1);
+                const auto format = block.blockFormat();
+                qreal lineBottom = line.rect().bottom();
+                if (format.lineHeightType() == QTextBlockFormat::FixedHeight) {
+                    // Split the fixed leading around the last line's glyph area.
+                    const qreal glyphHeight = line.ascent() + line.descent();
+                    const qreal leading = geometry.documentLength(format.lineHeight()) - glyphHeight;
+                    lineBottom = line.y() + glyphHeight + qMax(0.0, leading / 2);
+                }
+                contentEnd = qMax(contentEnd, origin + lineBottom);
+            }
+        }
+    }
+    if (contentEnd <= top)
+        return {bottom, continues};
+    // A row that ends here keeps its padding and minimum height. Its closing
+    // border follows the row even if the next row had to move to a new page.
+    return {qMin<qreal>(bottom, qCeil(continues ? contentEnd : qMax(contentEnd, rowEnd))), continues};
+}
+
+void collectSplitCellPadding(QList<QPair<QTextTableCell, qreal>> &padding, const QTextTable &table,
+                             int row, qreal top, qreal bottom, const QAbstractTextDocumentLayout &layout,
+                             const QtTextGeometry &geometry)
+{
+    for (int column = 0; column < table.columns();) {
+        const auto cell = table.cellAt(row, column);
+        column += cell.columnSpan();
+        const auto format = cell.format().toTableCellFormat();
+        const auto alignment = format.verticalAlignment();
+        if (alignment != QTextCharFormat::AlignMiddle && alignment != QTextCharFormat::AlignBottom)
+            continue;
+        const auto block = cell.firstCursorPosition().block();
+        if (block != cell.lastCursorPosition().block() || block.text().contains(QChar::ObjectReplacementCharacter))
+            continue;
+        const auto bounds = layout.blockBoundingRect(block);
+        const auto text = block.layout()->boundingRect().translated(bounds.topLeft());
+        const qreal upper = top + geometry.documentLength(format.topPadding());
+        const qreal lower = bottom - geometry.documentLength(format.bottomPadding());
+        if (text.isEmpty() || text.height() >= lower - upper || text.bottom() > lower)
+            continue;
+        const qreal space = lower - upper - text.height();
+        const qreal offset = upper - text.top() + (alignment == QTextCharFormat::AlignMiddle ? space / 2 : space);
+        if (offset > 0)
+            padding.append({cell, geometry.length(offset)});
+    }
+}
+
 void appendPageBorders(QList<DocumentLayout::TableStroke> &strokes, const QTextTable &table, int row, qreal edge,
                        bool top, const QTextTableFormat &tableFormat, const QAbstractTextDocumentLayout *layout,
                        const QtTextGeometry &geometry)
@@ -453,6 +545,23 @@ void appendPageBorders(QList<DocumentLayout::TableStroke> &strokes, const QTextT
 
 }
 
+void DocumentLayout::resetSplitTablePadding(LayoutGroup &group)
+{
+    if (group.splitCellPadding.isEmpty())
+        return;
+    QTextCursor edit(group.layout.get());
+    edit.beginEditBlock();
+    for (auto &[cell, padding] : group.splitCellPadding) {
+        auto format = cell.format();
+        const auto top = format.doubleProperty(QTextFormat::TableCellTopPadding);
+        format.setProperty(QTextFormat::TableCellTopPadding, qMax(0.0, top - padding));
+        format.clearProperty(TableSplitTopPadding);
+        cell.setFormat(format);
+    }
+    edit.endEditBlock();
+    group.splitCellPadding.clear();
+}
+
 void DocumentLayout::placeTablePageBorders(LayoutGroup &group, const QTextDocument &document, qreal height) const
 {
     group.indexedTablePages.clear();
@@ -461,12 +570,23 @@ void DocumentLayout::placeTablePageBorders(LayoutGroup &group, const QTextDocume
     if (pageCount <= 1)
         return;
 
+    QSet<const QTextTable *> previews;
+    for (const auto &mapping : group.paragraphs) {
+        if (mapping.table)
+            previews.insert(mapping.table);
+    }
+    QSet<const QTextTable *> fixedTables;
+    for (const auto &table : group.editableTables) {
+        if (table.preserveFixedWidth)
+            fixedTables.insert(table.table);
+    }
     auto *layout = document.documentLayout();
     const auto place = [&](QTextTable &table) {
         const auto frame = layout->frameBoundingRect(&table);
         const int firstPage = qBound(0, qFloor(frame.top() / height), pageCount - 1);
         const int lastPage = qBound(0, qFloor(frame.bottom() / height), pageCount - 1);
         const auto tableFormat = table.format();
+        const bool preview = previews.contains(&table);
         if (firstPage == lastPage || !tableFormat.borderCollapse())
             return;
 
@@ -507,15 +627,26 @@ void DocumentLayout::placeTablePageBorders(LayoutGroup &group, const QTextDocume
             if (frame.bottom() <= nextOrigin + nextPage.body.top())
                 break;
 
-            const qreal bottom = page.body.bottom() - m_geometry.documentLength(tableFormat.bottomMargin());
-            row = lastRowBefore(row, pageIndex * height + bottom);
+            const qreal pageTop = pageIndex * height + page.body.top();
+            const qreal edge = page.body.bottom() - m_geometry.documentLength(tableFormat.bottomMargin());
+            row = lastRowBefore(row, pageIndex * height + edge);
             if (row < 0)
                 continue;
 
-            // Qt omits the outgoing border and can draw the incoming border
-            // above the body. Paint both cut edges inward from the page body.
-            appendPageBorders(page.tablePageBorders, table, row, pageIndex * height + qFloor(bottom),
-                              false, tableFormat, layout, m_geometry);
+            const qreal pageBottom = pageIndex * height + qFloor(edge);
+            qreal bottom = pageBottom;
+            if (preview || fixedTables.contains(&table)) {
+                const auto fragment = tableFragmentEnd(table, row, pageTop, pageBottom, *layout, m_geometry);
+                bottom = fragment.bottom;
+                if (bottom < pageBottom) {
+                    page.splitTableBottom = bottom;
+                    if (fragment.rowContinues && rowTops.at(row) >= pageTop)
+                        collectSplitCellPadding(group.splitCellPadding, table, row, rowTops.at(row),
+                                                bottom, *layout, m_geometry);
+                }
+            }
+            // Qt omits the outgoing border and can draw the incoming border above the body.
+            appendPageBorders(page.tablePageBorders, table, row, bottom, false, tableFormat, layout, m_geometry);
             nextPage.hasTableContinuation = true;
             const qreal top = nextPage.body.top() + m_geometry.documentLength(tableFormat.topMargin());
             const int firstRow = tableFormat.headerRowCount() > 0 ? 0 : lastRowBefore(row, nextOrigin + top + 1);
@@ -531,6 +662,18 @@ void DocumentLayout::placeTablePageBorders(LayoutGroup &group, const QTextDocume
         }
     };
     visit(visit, document.rootFrame());
+    if (!group.splitCellPadding.isEmpty()) {
+        // Use the same geometry for painting, the cursor and selection in these cells.
+        QTextCursor edit(group.layout.get());
+        edit.beginEditBlock();
+        for (auto &[cell, padding] : group.splitCellPadding) {
+            auto format = cell.format().toTableCellFormat();
+            format.setTopPadding(format.topPadding() + padding);
+            format.setProperty(TableSplitTopPadding, padding);
+            cell.setFormat(format);
+        }
+        edit.endEditBlock();
+    }
 }
 
 DocumentLayout::TablePageDecoration DocumentLayout::tablePageDecoration(const Page &page, const LayoutGroup &group) const

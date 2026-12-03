@@ -381,6 +381,8 @@ void PagedEditor::updatePointerCursor(QPointF point)
                     shape = PictureHandles::cursorShape(*handle, picture->rotation);
             }
         }
+        if (shape == Qt::IBeamCursor && !isOnPaper(point))
+            shape = Qt::ArrowCursor;
         if (shape == Qt::IBeamCursor) {
             const int position = pictureAt(point);
             if (position >= 0) {

@@ -5,6 +5,7 @@
 
 #include <QAbstractTextDocumentLayout>
 #include <QPainter>
+#include <QPainterPath>
 #include <QtMath>
 #include <algorithm>
 #include <initializer_list>
@@ -150,6 +151,9 @@ void DocumentLayout::paintPage(QPainter &painter, int index, const QPalette &pal
     const QRectF bodySlice(-page.horizontalShift, slice.y() + page.body.top(),
                            slice.width(), page.body.height());
     const auto tableEdges = tablePageDecoration(page, group);
+    if (page.splitTableBottom > 0)
+        painter.setClipRect(QRectF(bodySlice.left(), slice.top(), slice.width(),
+                                  page.splitTableBottom - slice.top()), Qt::IntersectClip);
     if (tableEdges.continuation) {
         const auto top = slice.y() + qCeil(page.body.top());
         painter.setClipRect(QRectF(bodySlice.left(), top, slice.width(), slice.bottom() - top), Qt::IntersectClip);
@@ -189,6 +193,7 @@ void DocumentLayout::paintPage(QPainter &painter, int index, const QPalette &pal
             if (overlay && overlay != cellPreedit)
                 hideText(overlay->oldProjectedStart, overlay->oldProjectedStart + overlay->oldProjectedLength);
         }
+        const auto hiddenSelections = context.selections.size();
         for (const auto &selection : selections) {
             if (selection.document() != &m_body || !selection.hasSelection())
                 continue;
@@ -203,7 +208,67 @@ void DocumentLayout::paintPage(QPainter &painter, int index, const QPalette &pal
                 context.selections.append(projected);
             }
         }
-        document.documentLayout()->draw(&painter, context);
+        struct MarginText
+        {
+            const QTextLayout *layout;
+            QPointF origin;
+            QList<QTextLayout::FormatRange> formats;
+        };
+        QList<MarginText> marginText;
+        const auto body = page.body.translated(-page.horizontalShift, slice.y());
+        if (context.selections.size() > hiddenSelections && !group.editableTables.isEmpty()) {
+            const PositionMapping *previous = nullptr;
+            for (const auto &line : linesOnPage(page, group)) {
+                if (line.paragraph == previous)
+                    continue;
+                previous = line.paragraph;
+                const auto &block = previous->projectedBlock;
+                const auto *text = block.layout();
+                const auto bounds = text->boundingRect().translated(line.origin);
+                if ((bounds.left() >= body.left() && bounds.right() <= body.right())
+                    || !QTextCursor(block).currentTable())
+                    continue;
+                QList<QTextLayout::FormatRange> formats;
+                for (qsizetype i = hiddenSelections; i < context.selections.size(); ++i) {
+                    const auto &selection = context.selections[i];
+                    const int start = qMax(block.position(), selection.cursor.selectionStart());
+                    const int end = qMin(block.position() + block.length(), selection.cursor.selectionEnd());
+                    if (start < end)
+                        formats.append({start - block.position(), end - start, selection.format});
+                }
+                if (formats.isEmpty())
+                    continue;
+                // The document layout clips selected text to the root frame's
+                // margins. Redraw selected glyphs there over the normal document.
+                QTextCharFormat transparent;
+                transparent.setForeground(Qt::transparent);
+                transparent.setBackground(Qt::transparent);
+                formats.prepend({0, block.length(), transparent});
+                marginText.append({text, line.origin - text->position(), std::move(formats)});
+            }
+        }
+        auto *documentLayout = document.documentLayout();
+        if (marginText.isEmpty()) {
+            documentLayout->draw(&painter, context);
+        } else {
+            const QRectF bodyColumn(body.left(), slice.top(), body.width(), slice.height());
+            QPainterPath margins;
+            margins.addRect(slice.translated(-page.horizontalShift, 0));
+            margins.addRect(bodyColumn);
+            painter.save();
+            painter.setClipRect(bodyColumn, Qt::IntersectClip);
+            documentLayout->draw(&painter, context);
+            painter.restore();
+            painter.save();
+            painter.setClipPath(margins, Qt::IntersectClip);
+            context.selections.resize(hiddenSelections);
+            documentLayout->draw(&painter, context);
+            painter.setPen(palette.color(QPalette::Text));
+            const auto paperSlice = slice.translated(-page.horizontalShift, 0);
+            for (const auto &entry : marginText)
+                entry.layout->draw(&painter, entry.origin, entry.formats, paperSlice);
+            painter.restore();
+        }
     }
     if (group.hasTabLeaders) {
         painter.save();

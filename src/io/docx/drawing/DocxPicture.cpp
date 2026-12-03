@@ -186,7 +186,7 @@ PictureSource pictureSource(const QDomElement &run)
     const auto choice = payload.firstChildElement();
     const auto fallback = choice.nextSiblingElement();
     if (!isCompatibility(choice, u"Choice") || !isCompatibility(fallback, u"Fallback")
-        || !fallback.nextSiblingElement().isNull())
+        || !fallback.nextSiblingElement().isNull() || alternateBranch(payload) != choice)
         return {};
     const auto drawing = choice.firstChildElement();
     const auto legacy = fallback.firstChildElement();

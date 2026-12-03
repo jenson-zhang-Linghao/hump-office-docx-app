@@ -278,7 +278,11 @@ int DocumentLayout::positionAt(int index, QPointF point, int fallback) const
     const QPointF local = point;
     point.setX(qBound(0.0, point.x() - page.horizontalShift, page.paper.width()));
     point.setY(page.localPage * page.paper.height() + qBound(0.0, point.y(), page.paper.height() - 0.01));
-    const int hit = group.document(m_body).documentLayout()->hitTest(point, Qt::FuzzyHit);
+    int hit = -1;
+    if (local.x() < page.body.left() || local.x() > page.body.right())
+        hit = positionInWideTable(page, group, point);
+    if (hit < 0)
+        hit = group.document(m_body).documentLayout()->hitTest(point, Qt::FuzzyHit);
     if (m_pageCell && m_pageCell->page == index
         && ((hit >= m_pageCell->projected.firstPosition() && hit <= m_pageCell->projected.lastPosition())
             || m_pageCell->bounds.contains(local))) {

@@ -1,5 +1,6 @@
 #include "layout/DocumentLayout.h"
 #include "editor/qt/PictureObject.h"
+#include "layout/text/WordFont.h"
 
 #include <QAbstractTextDocumentLayout>
 #include <QPainter>
@@ -57,18 +58,21 @@ std::unique_ptr<QTextDocument> DocumentLayout::createBandLayout(const PageSectio
     const auto margins = section.layoutMargins();
     const auto width = section.paper.width() - margins.left() - margins.right();
     document->setTextWidth(qMax(1.0, width));
+    const auto compression = WordFont::spacingControl(m_body);
     QTextCursor cursor(document.get());
     bool first = true;
     for (const auto &block : band.blocks) {
         const auto *paragraph = std::get_if<Paragraph>(&block);
         if (!paragraph)
             continue;
+        auto format = paragraph->format;
+        WordFont::applyParagraphSpacing(format, paragraph->textFormat, m_body.defaultFont(), &m_device, section.lineGridPitch);
         if (first) {
-            cursor.setBlockFormat(m_geometry.paragraph(paragraph->format));
+            cursor.setBlockFormat(m_geometry.paragraph(format));
             cursor.setBlockCharFormat(paragraph->textFormat);
             first = false;
         } else {
-            cursor.insertBlock(m_geometry.paragraph(paragraph->format), paragraph->textFormat);
+            cursor.insertBlock(m_geometry.paragraph(format), paragraph->textFormat);
         }
         for (const auto &run : paragraph->runs) {
             if (run.picture) {
@@ -86,7 +90,7 @@ std::unique_ptr<QTextDocument> DocumentLayout::createBandLayout(const PageSectio
                 text = formatPageNumber(totalPages, run.numberFormat);
             else if (run.field == PageField::SectionPageCount)
                 text = formatPageNumber(sectionPages, run.numberFormat);
-            cursor.insertText(text, run.format);
+            WordFont::insertText(cursor, text, run.format, compression, &m_device);
         }
     }
     document->setLayoutEnabled(true);

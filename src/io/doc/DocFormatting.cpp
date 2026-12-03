@@ -316,6 +316,10 @@ void DocFormatting::writeRunProperties(QDomElement target, const Properties &pro
         case 0x4a50: setFont(u"eastAsia", data); break;
         case 0x4a51: setFont(u"hAnsi", data); break;
         case 0x4a5e: setFont(u"cs", data); break;
+        case 0x286f:
+            if (const auto hint = data.u8(0); hint <= 2)
+                fonts[u"hint"_s] = QStringList{u"default"_s, u"eastAsia"_s, u"cs"_s}.at(hint);
+            break;
         }
     }
     emitAttributes(target, u"rFonts", fonts);

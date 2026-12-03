@@ -167,6 +167,13 @@ DocxPackage Import::read()
             wordValue(xml.documentElement(), u"defaultTabStop", settings.u16(10));
         if (settings.u8(0) & 1)
             wordElement(xml.documentElement(), u"evenAndOddHeaders");
+        // Dop97 stores the character spacing mode in DopTypography.iJustification.
+        if (settings.has(90, 2)) {
+            const auto compression = (settings.u16(90) >> 1) & 3;
+            if (compression == 1 || compression == 2)
+                wordValue(xml.documentElement(), u"characterSpacingControl",
+                          compression == 1 ? u"compressPunctuation"_s : u"compressPunctuationAndJapaneseKana"_s);
+        }
         main.relationships.add(u"settings", u"settings.xml"_s);
         overrideContentType(u"word/settings.xml"_s, QString(WordContentType) + u"settings+xml");
         m_parts.insert(u"word/settings.xml"_s, xml.toByteArray(-1));

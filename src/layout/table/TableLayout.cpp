@@ -1,4 +1,6 @@
 #include "layout/table/TableLayout.h"
+#include "editor/qt/DocumentBlock.h"
+#include "editor/qt/DocumentAdapter.h"
 #include "editor/qt/PictureObject.h"
 #include "layout/QtTextGeometry.h"
 #include "layout/text/WordFont.h"
@@ -30,16 +32,19 @@ void TableLayout::appendPreviewCell(QTextCursor &cursor, const TableCell &cell, 
         const auto *protect = std::get_if<ProtectedBlock>(&content);
         const auto &paragraph = protect ? protect->placeholder : std::get<Paragraph>(content);
         auto format = paragraph.format;
+        auto &document = *cursor.document();
+        const auto *device = document.documentLayout()->paintDevice();
+        const qreal dpi = device ? device->logicalDpiY() : 96;
+        const int characters = format.intProperty(DocumentBlock::FirstLineChars);
+        if (characters != 0)
+            format.setTextIndent(WordFont::emSize(paragraph.textFormat, document.defaultFont(), dpi) * characters / 100);
         if (format.lineHeightType() == QTextBlockFormat::SingleHeight
             || format.lineHeightType() == QTextBlockFormat::ProportionalHeight) {
-            auto &document = *cursor.document();
-            const auto *device = document.documentLayout()->paintDevice();
             qreal songHeight = 0;
             for (const auto &run : paragraph.runs) {
                 if (!run.picture && QStringView(run.text).trimmed().isEmpty())
                     continue;
-                const auto height = WordFont::songLineHeight(run.format, run.text, document.defaultFont(),
-                    device ? device->logicalDpiY() : 96);
+                const auto height = WordFont::songLineHeight(run.format, run.text, document.defaultFont(), dpi);
                 if (run.picture || height <= 0 || (songHeight > 0 && songHeight != height)) {
                     songHeight = 0;
                     break;
@@ -48,6 +53,13 @@ void TableLayout::appendPreviewCell(QTextCursor &cursor, const TableCell &cell, 
             }
             if (songHeight > 0)
                 format.setLineHeight(format.lineHeight(songHeight), QTextBlockFormat::FixedHeight);
+        }
+        WordFont::applyParagraphSpacing(format, paragraph.textFormat, document.defaultFont(), device);
+        if (cell.format.boolProperty(TableHideEndMark) && &content == &cell.content.blocks.last()
+            && std::ranges::all_of(paragraph.runs, [](const Run &run) { return run.text.isEmpty() && !run.picture; })) {
+            format.setLineHeight(0, QTextBlockFormat::FixedHeight);
+            format.setTopMargin(0);
+            format.setBottomMargin(0);
         }
         format = m_geometry.paragraph(format);
         if (reuseBlock) {
@@ -63,7 +75,8 @@ void TableLayout::appendPreviewCell(QTextCursor &cursor, const TableCell &cell, 
                 const auto usable = width - paragraph.format.leftMargin() - paragraph.format.rightMargin();
                 PictureObject::insert(cursor, run.picture, run.format, QSizeF(qMax(1.0, usable), pageBodyHeight), true);
             } else {
-                cursor.insertText(run.text, WordFont::displayFormat(run.format, WordFont::hasEastAsianGlyph(run.text)));
+                WordFont::insertText(cursor, run.text, WordFont::displayFormat(run.format, WordFont::hasEastAsianGlyph(run.text)),
+                                     WordFont::spacingControl(document), device);
             }
         }
     }
@@ -148,7 +161,7 @@ std::unique_ptr<QTextDocument> TableLayout::measureCell(const TableCell &cell, c
 }
 
 QTextTable *TableLayout::appendPreview(QTextCursor &cursor, const Table &preview, qreal availableWidth,
-                                       qreal pageBodyHeight)
+                                       qreal pageBodyHeight, qreal sideMargin)
 {
     if (!m_previewRenderer)
         m_previewRenderer = new TableCellRenderer(*cursor.document());
@@ -178,7 +191,9 @@ QTextTable *TableLayout::appendPreview(QTextCursor &cursor, const Table &preview
     const qreal fallback = knownCount ? known / knownCount : availableWidth / widths.size();
     for (const auto width : widths)
         total += width > 0 ? width : fallback;
-    const qreal fitted = qBound(1.0, requested > 0 ? requested : total, availableWidth);
+    // A centered fixed-width table may extend into the margins in Word.
+    const qreal widthLimit = availableWidth + (TableWidths::isCenteredFixed(format) ? 2 * sideMargin : 0);
+    const qreal fitted = qBound(1.0, requested > 0 ? requested : total, widthLimit);
     // Anchor the table to the section's content area, including for right and center alignment.
     const qreal offset = alignment == Qt::AlignRight ? availableWidth - fitted
         : alignment == Qt::AlignHCenter ? (availableWidth - fitted) / 2 : indent;
@@ -283,6 +298,10 @@ std::unique_ptr<QTextDocument> TableLayout::createCellDocument(const QTextDocume
     auto contents = std::make_unique<QTextDocument>();
     contents->setUndoRedoEnabled(false);
     contents->setDocumentMargin(0);
+    auto frame = contents->rootFrame()->frameFormat();
+    frame.setProperty(DocumentAdapter::CharacterSpacingControl,
+                      parent.rootFrame()->frameFormat().intProperty(DocumentAdapter::CharacterSpacingControl));
+    contents->rootFrame()->setFrameFormat(frame);
     contents->setDefaultFont(parent.defaultFont());
     contents->setDefaultTextOption(parent.defaultTextOption());
     contents->setUseDesignMetrics(parent.useDesignMetrics());
@@ -321,28 +340,29 @@ void TableLayout::updateEditableCellHeight(QTextTableCell target, const QTextTab
     const qreal top = original.hasProperty(QTextFormat::TableCellTopPadding) ? original.topPadding() : tablePadding;
     const qreal bottom = original.hasProperty(QTextFormat::TableCellBottomPadding) ? original.bottomPadding() : tablePadding;
     const auto &document = *target.firstCursorPosition().document();
-    const qreal naturalHeight = copyEditableCell(target, document, textWidth)->size().height() + top + bottom
-        + qCeil((original.topBorder() + original.bottomBorder()) / 2);
+    const qreal naturalHeight = copyEditableCell(target, document, textWidth)->size().height() + top + bottom;
+    const bool exact = original.intProperty(TableCellHeightRule) == int(TableRowHeightRule::Exact);
+    const qreal border = exact ? 0 : qCeil((original.topBorder() + original.bottomBorder()) / 2);
     // The text remains editable even when it outgrows a fixed height in Word.
-    const qreal extra = qMax(0.0, minimumHeight - naturalHeight);
+    const qreal extra = qMax(0.0, minimumHeight - naturalHeight - border);
     const qreal above = original.verticalAlignment() == QTextCharFormat::AlignBottom ? extra
         : original.verticalAlignment() == QTextCharFormat::AlignMiddle ? extra / 2 : 0;
     auto format = target.format().toTableCellFormat();
-    format.setTopPadding(m_geometry.length(top + above));
+    format.setTopPadding(m_geometry.length(top + above) + format.doubleProperty(TableSplitTopPadding));
     format.setBottomPadding(m_geometry.length(bottom + extra - above));
     if (format != target.format())
         target.setFormat(format);
 }
 
 QTextTable *TableLayout::appendEditable(QTextCursor &cursor, const QTextTable &source, qreal width, qreal em,
-                                        const CellWriter &writeCell) const
+                                        const CellWriter &writeCell, qreal sideMargin) const
 {
     auto format = source.format();
-    const auto widths = TableWidths::fit(source, width);
+    const auto widths = TableWidths::fit(source, width + 2 * sideMargin);
     const auto alignment = format.hasProperty(TableFloatingPlacement) ? Qt::AlignLeft : format.alignment();
-    const qreal extra = qMax(0.0, qFloor(width) - 1 - widths.content - widths.left - widths.right);
-    const qreal offset = alignment.testFlag(Qt::AlignRight) ? extra
-        : alignment.testFlag(Qt::AlignHCenter) ? extra / 2 : 0;
+    const qreal extra = qFloor(width) - 1 - widths.content - widths.left - widths.right;
+    const qreal offset = alignment.testFlag(Qt::AlignRight) ? qMax(0.0, extra)
+        : alignment.testFlag(Qt::AlignHCenter) ? qMax(-sideMargin, extra / 2) : 0;
     // Resolve alignment against the body or parent cell, not Qt's document width.
     format.setAlignment(Qt::AlignLeft);
     format.setLeftMargin(widths.left + offset);

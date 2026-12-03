@@ -8,7 +8,7 @@
 enum class LegacyDocLayout { Plain, PageAndSectionBreaks };
 
 inline QByteArray legacyDocFixture(bool encrypted = false, bool cyclic = false, const QByteArray &picture = {},
-                                   LegacyDocLayout layout = LegacyDocLayout::Plain)
+                                   LegacyDocLayout layout = LegacyDocLayout::Plain, bool compressPunctuation = false)
 {
     constexpr int sectorSize = 512;
     constexpr quint32 end = 0xfffffffe;
@@ -109,6 +109,15 @@ inline QByteArray legacyDocFixture(bool encrypted = false, bool cyclic = false, 
         u32(table + 53, 3 + unicode.size());
         u32(table + 59, free);
         u32(table + 71, free);
+    }
+    if (compressPunctuation) {
+        u32(root + 120, sectorSize);
+        u32(tableEntry + 120, sectorSize);
+        for (int i = 0; i < 8; ++i)
+            u32(sector(2) + i * 4, i == 7 ? end : i + 1);
+        u32(pairs + 31 * 8, 96);
+        u32(pairs + 31 * 8 + 4, 400);
+        u16(table + 96 + 90, 2);
     }
 
     const auto chpx = word + 1024;

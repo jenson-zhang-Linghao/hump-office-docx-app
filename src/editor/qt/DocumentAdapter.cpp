@@ -165,6 +165,8 @@ QList<Table> populate(const Document &model, QTextDocument &document)
     frame.setRightMargin(margins.right());
     frame.setBottomMargin(margins.bottom());
     frame.setProperty(DefaultWordFontMetrics, model.settings.useDefaultWordFontMetrics);
+    frame.setProperty(CharacterSpacingControl, int(model.settings.characterSpacingControl));
+    frame.setProperty(LegacyPunctuationMetrics, model.settings.useLegacyPunctuationMetrics);
     frame.setProperty(Reference::BibliographyStyle, int(model.settings.citationStyle));
     document.rootFrame()->setFrameFormat(frame);
 

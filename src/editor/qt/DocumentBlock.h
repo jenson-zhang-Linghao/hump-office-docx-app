@@ -23,6 +23,12 @@ constexpr int CoverPage = QTextFormat::UserProperty + 41;
 constexpr int CommentIds = QTextFormat::UserProperty + 42;
 constexpr int BookmarkBoundary = QTextFormat::UserProperty + 55;
 constexpr int EmbeddedObjectPreview = QTextFormat::UserProperty + 58;
+constexpr int FontHint = QTextFormat::UserProperty + 61;
+constexpr int BeforeSpacingLines = QTextFormat::UserProperty + 64;
+constexpr int AfterSpacingLines = QTextFormat::UserProperty + 65;
+constexpr int BeforeAutoSpacing = QTextFormat::UserProperty + 66;
+constexpr int AfterAutoSpacing = QTextFormat::UserProperty + 67;
+constexpr int FixedAutoSpacing = QTextFormat::UserProperty + 68;
 constexpr int CharacterStyle = QTextFormat::UserProperty + 24;
 constexpr int Highlight = QTextFormat::UserProperty + 23;
 

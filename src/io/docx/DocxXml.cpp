@@ -1,5 +1,10 @@
 #include "io/docx/DocxXml.h"
 
+#include <QRegularExpression>
+#include <algorithm>
+#include <array>
+#include <cmath>
+
 namespace Docx {
 using namespace Qt::StringLiterals;
 
@@ -54,6 +59,101 @@ bool isWord(const QDomElement &element, QStringView name)
     return ns == WordNs || ns == StrictWordNs;
 }
 
+namespace {
+
+constexpr auto Compatibility = u"http://schemas.openxmlformats.org/markup-compatibility/2006";
+
+bool supportedNamespace(QStringView uri)
+{
+    static constexpr std::array<QStringView, 12> supported{
+        u"http://schemas.openxmlformats.org/wordprocessingml/2006/main", StrictWordNs,
+        u"http://schemas.openxmlformats.org/drawingml/2006/main", u"http://purl.oclc.org/ooxml/drawingml/main",
+        u"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing",
+        u"http://purl.oclc.org/ooxml/drawingml/wordprocessingDrawing",
+        u"http://schemas.openxmlformats.org/drawingml/2006/picture", u"http://purl.oclc.org/ooxml/drawingml/picture",
+        u"http://schemas.microsoft.com/office/word/2010/wordprocessingShape",
+        u"urn:schemas-microsoft-com:vml", u"urn:schemas-microsoft-com:office:office", Compatibility
+    };
+    return std::ranges::find(supported, uri) != supported.end();
+}
+
+QString compatibilityAttribute(const QDomElement &element, QStringView name)
+{
+    const auto attributes = element.attributes();
+    for (int i = 0; i < attributes.count(); ++i) {
+        const auto attribute = attributes.item(i).toAttr();
+        const auto qualified = attribute.nodeName();
+        if (localName(qualified) == name
+            && (attribute.namespaceURI() == Compatibility
+                || (!prefixOf(qualified).isEmpty() && resolveNamespace(element, prefixOf(qualified)) == Compatibility)))
+            return attribute.value().simplified();
+    }
+    return {};
+}
+
+}
+
+bool isAlternateContent(const QDomElement &element)
+{
+    return localName(element.tagName()) == u"AlternateContent" && elementNamespace(element) == Compatibility;
+}
+
+QDomElement alternateBranch(const QDomElement &element)
+{
+    QDomElement fallback;
+    for (auto node = element.firstChildElement(); !node.isNull(); node = node.nextSiblingElement()) {
+        if (elementNamespace(node) != Compatibility)
+            continue;
+        const auto tag = node.tagName();
+        if (localName(tag) == u"Fallback") {
+            if (fallback.isNull())
+                fallback = node;
+        } else if (localName(tag) == u"Choice") {
+            const auto requiresPrefixes = node.attribute(u"Requires"_s).simplified().split(u' ', Qt::SkipEmptyParts);
+            if (!requiresPrefixes.isEmpty() && std::ranges::all_of(requiresPrefixes, [&](const QString &prefix) {
+                return supportedNamespace(resolveNamespace(node, prefix));
+            }))
+                return node;
+        }
+    }
+    return fallback;
+}
+
+QList<QDomElement> compatibleChildren(const QDomElement &parent)
+{
+    QList<QDomElement> result;
+    for (auto node = parent.firstChildElement(); !node.isNull(); node = node.nextSiblingElement()) {
+        if (isAlternateContent(node)) {
+            result.append(compatibleChildren(alternateBranch(node)));
+            continue;
+        }
+        const auto uri = elementNamespace(node);
+        if (uri.isEmpty() || supportedNamespace(uri)) {
+            result.append(node);
+            continue;
+        }
+        bool ignorable = false;
+        bool process = false;
+        for (auto scope = node; !scope.isNull() && !(ignorable && process); scope = scope.parentNode().toElement()) {
+            const auto prefixes = compatibilityAttribute(scope, u"Ignorable").split(u' ', Qt::SkipEmptyParts);
+            for (const auto &prefix : prefixes)
+                ignorable |= resolveNamespace(scope, prefix) == uri;
+            const auto names = compatibilityAttribute(scope, u"ProcessContent").split(u' ', Qt::SkipEmptyParts);
+            for (const auto &qualified : names) {
+                const auto prefix = prefixOf(qualified);
+                const auto name = localName(qualified);
+                process |= !prefix.isEmpty() && resolveNamespace(scope, prefix) == uri
+                    && (name == u"*" || name == localName(node.tagName()));
+            }
+        }
+        if (!ignorable)
+            result.append(node);
+        else if (process)
+            result.append(compatibleChildren(node));
+    }
+    return result;
+}
+
 QDomElement child(const QDomElement &parent, QStringView name)
 {
     for (auto item = parent.firstChildElement(); !item.isNull(); item = item.nextSiblingElement()) {
@@ -91,6 +191,44 @@ int integer(const QDomElement &element, QStringView name, int fallback)
     bool valid = false;
     const int number = attr(element, name).toInt(&valid);
     return valid ? number : fallback;
+}
+
+static qreal measurement(const QString &value, qreal unitsPerPoint, qreal fallback)
+{
+    bool valid = false;
+    const auto integer = value.toLongLong(&valid);
+    if (valid)
+        return integer;
+
+    static const QRegularExpression absolute(uR"(^([+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+))(mm|cm|in|pt|pc|pi)$)"_s);
+    const auto match = absolute.match(value.trimmed());
+    if (!match.hasMatch())
+        return fallback;
+    const auto unit = match.capturedView(2);
+    const auto points = unit == u"in" ? 72.0 : unit == u"cm" ? 72.0 / 2.54
+        : unit == u"mm" ? 72.0 / 25.4 : unit == u"pt" ? 1.0 : 12.0;
+    const auto length = match.captured(1).toDouble(&valid) * points * unitsPerPoint;
+    return valid && std::isfinite(length) ? length : fallback;
+}
+
+qreal twips(const QDomElement &element, QStringView name, qreal fallback)
+{
+    return measurement(attr(element, name), 20, fallback);
+}
+
+qreal halfPoints(const QDomElement &element, QStringView name, qreal fallback)
+{
+    return measurement(attr(element, name), 2, fallback);
+}
+
+qreal tablePercentage(const QDomElement &element, QStringView name)
+{
+    const auto value = attr(element, name).trimmed();
+    if (!value.endsWith(u'%'))
+        return integer(element, name, 0) / 50.0;
+    bool valid = false;
+    const auto percent = QStringView(value).chopped(1).toDouble(&valid);
+    return valid && std::isfinite(percent) ? percent : 0;
 }
 
 bool enabled(const QDomElement &element)

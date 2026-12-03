@@ -77,15 +77,14 @@ void scanProtectedText(const QDomElement &element, DocumentStatistics &stats, QS
         text += u' ';
         return;
     }
-    if (localName(element.tagName()) == u"AlternateContent"
-        && elementNamespace(element) == u"http://schemas.openxmlformats.org/markup-compatibility/2006") {
-        scanProtectedText(element.firstChildElement(), stats, text);
+    if (isAlternateContent(element)) {
+        scanProtectedText(alternateBranch(element), stats, text);
         return;
     }
     const bool paragraph = isWord(element, u"p");
     QString paragraphText;
     auto &output = paragraph ? paragraphText : text;
-    for (auto node = element.firstChildElement(); !node.isNull(); node = node.nextSiblingElement())
+    for (const auto &node : compatibleChildren(element))
         scanProtectedText(node, stats, output);
     if (paragraph)
         stats.addParagraph(paragraphText);
@@ -256,7 +255,7 @@ PageSection readSection(const QDomElement &properties, const PageSection &previo
         section.margins = QMarginsF(96, 96, 96, 96);
     }
     const auto measure = [](const QDomElement &element, QStringView key, qreal fallback) {
-        return integer(element, key, qRound(fallback / Twip)) * Twip;
+        return twips(element, key, fallback / Twip) * Twip;
     };
     section.paper = QSizeF(qBound(96.0, measure(page, u"w", section.paper.width()), 2112.0),
                            qBound(96.0, measure(page, u"h", section.paper.height()), 2112.0));
@@ -277,6 +276,10 @@ PageSection readSection(const QDomElement &properties, const PageSection &previo
         : SectionStart::NextPage;
     section.differentFirst = enabled(child(properties, u"titlePg"));
     section.differentEven = enabled(child(settings, u"evenAndOddHeaders"));
+    const auto grid = child(properties, u"docGrid");
+    const auto gridType = attr(grid, u"type");
+    section.lineGridPitch = gridType == u"lines" || gridType == u"linesAndChars"
+        ? qBound(0.0, twips(grid, u"linePitch"), 31680.0) * Twip : 0;
     const auto numbering = child(properties, u"pgNumType");
     section.firstPageNumber = qMax(-1, integer(numbering, u"start", -1));
     section.numberFormat = attr(numbering, u"fmt");
@@ -291,6 +294,9 @@ struct DocxFile::Data
     QString mainPart = MainPart;
     QDomDocument document;
     QDomDocument styles;
+    ThemeFonts theme;
+    QChar decimal = u'.';
+    bool fixedAutoSpacing = false;
     bool implicitStyles = false;
     bool legacyImport = false;
     QString legacySource;
@@ -345,7 +351,7 @@ DrawingImage DocxFile::Data::imageAt(const DocxPackage &package, const QString &
 
 Styles DocxFile::Data::bandStyles(const DocxPackage &package, const QString &part) const
 {
-    Styles result(styles);
+    Styles result(styles, theme, decimal, fixedAutoSpacing);
     result.loadImage = [this, &package, relationships = readRelationships(package, part)](const QString &id) {
         return id.isEmpty() ? DrawingImage{} : imageAt(package, relationships.find(u"image"_s, id));
     };
@@ -662,11 +668,23 @@ void DocxFile::Data::readModel()
             entry = links.insert(source, readRelationships(parts, source));
         return entry->find(type, id);
     };
-    Styles styleReader(styles);
+    QDomDocument settings;
+    readXml(settings, parts.value(relationship(mainPart, u"settings"_s)).readAll());
+    const auto preferences = settings.documentElement();
+    QDomDocument themeXml;
+    const auto themePart = relationship(mainPart, u"theme"_s);
+    if (!themePart.isEmpty())
+        readXml(themeXml, parts.value(themePart).readAll());
+    theme = ThemeFonts(themeXml, preferences);
+    const auto separator = attr(child(preferences, u"decimalSymbol"), u"val");
+    if (!separator.isEmpty())
+        decimal = separator.front();
+    fixedAutoSpacing = enabled(child(child(preferences, u"compat"), u"doNotUseHTMLParagraphAutoSpacing"));
+    Styles styleReader(styles, theme, decimal, fixedAutoSpacing);
     const auto defaults = child(styles.documentElement(), u"docDefaults");
     const auto defaultRun = child(child(defaults, u"rPrDefault"), u"rPr");
     model.settings.useDefaultWordFontMetrics = child(defaultRun, u"rFonts").isNull()
-        && relationship(mainPart, u"theme"_s).isEmpty();
+        && themePart.isEmpty();
     styleReader.noteNumber = [&noteNumbers](NoteKind kind, int id) { return noteNumbers.at(int(kind)).value(id, id); };
     for (const auto kind : {NoteKind::Footnote, NoteKind::Endnote}) {
         QDomDocument noteXml;
@@ -726,14 +744,17 @@ void DocxFile::Data::readModel()
     model.styles = styleReader.model;
     QDomDocument numbering;
     if (readXml(numbering, parts.value(relationship(mainPart, u"numbering"_s)).readAll()))
-        model.numbering = readNumbering(numbering);
+        model.numbering = readNumbering(numbering, styleReader);
     model.body.partName = mainPart;
-    QDomDocument settings;
-    readXml(settings, parts.value(relationship(mainPart, u"settings"_s)).readAll());
-    const auto preferences = settings.documentElement();
     model.settings.trackingRevisions = savedTracking = enabled(child(preferences, u"trackRevisions"));
-    const int tabStop = integer(child(preferences, u"defaultTabStop"), u"val", 720);
-    model.settings.defaultTabStop = (tabStop > 0 ? qMin(tabStop, 14400) : 720) * Twip;
+    const auto compression = attr(child(preferences, u"characterSpacingControl"), u"val");
+    model.settings.useLegacyPunctuationMetrics = legacyImport;
+    if (compression == u"compressPunctuation")
+        model.settings.characterSpacingControl = CharacterSpacingControl::Punctuation;
+    else if (compression == u"compressPunctuationAndJapaneseKana")
+        model.settings.characterSpacingControl = CharacterSpacingControl::PunctuationAndKana;
+    const qreal tabStop = twips(child(preferences, u"defaultTabStop"), u"val", 720);
+    model.settings.defaultTabStop = (tabStop > 0 ? qMin(tabStop, 14400.0) : 720) * Twip;
     auto percent = attr(child(preferences, u"zoom"), u"percent");
     if (percent.endsWith(u'%'))
         percent.chop(1);
@@ -1250,7 +1271,8 @@ Paragraph DocxFile::galleryStyle(const GalleryStyle &preset)
         result.format.merge(generated->paragraphFormat());
         result.textFormat.merge(generated->textFormat());
     } else {
-        Styles(data.styles).apply(id, preset.character ? nullptr : &result, result.textFormat);
+        Styles(data.styles, data.theme, data.decimal, data.fixedAutoSpacing)
+            .apply(id, preset.character ? nullptr : &result, result.textFormat);
     }
     if (preset.character) {
         result.textFormat.setProperty(DocumentBlock::CharacterStyle, id);

@@ -9,20 +9,75 @@
 namespace LegacyDoc {
 namespace {
 
-void writeBorders(QDomElement target, Bytes data, int count, bool modern)
+constexpr std::array BorderNames{u"top", u"left", u"bottom", u"right", u"insideH", u"insideV"};
+using CellMargins = std::array<int, 4>;
+constexpr CellMargins InheritedMargins{-1, -1, -1, -1};
+
+void writeBorder(QDomElement target, QStringView name, Bytes data)
 {
-    const std::array names{u"top", u"left", u"bottom", u"right", u"insideH", u"insideV"};
-    const QStringList kinds{u"nil"_s,u"single"_s,u"thick"_s,u"double"_s,u"single"_s,u"hair"_s,
-        u"dotted"_s,u"dashed"_s,u"dotDash"_s,u"dotDotDash"_s,u"triple"_s};
-    const int step = modern ? 8 : 4;
-    for (int i = 0; i < count && data.has(i * step, step); ++i) {
-        const int offset = i * step;
-        const int format = offset + (modern ? 4 : 0);
-        const auto type = data.u8(format + 1);
-        auto line = wordElement(target, names[i]);
-        wordAttr(line, u"val", kinds.value(type, type == 255 ? u"nil"_s : u"single"_s));
+    const QStringList kinds{u"nil"_s, u"single"_s, u"thick"_s, u"double"_s, u"single"_s, u"hair"_s,
+        u"dotted"_s, u"dashed"_s, u"dotDash"_s, u"dotDotDash"_s, u"triple"_s};
+    const bool modern = data.size() == 8;
+    const int format = modern ? 4 : 0;
+    const auto type = data.u8(format + 1);
+    auto line = wordElement(target, name);
+    wordAttr(line, u"val", kinds.value(type, type == 255 ? u"nil"_s : u"single"_s));
+    if (type != 0 && type != 255) {
         wordAttr(line, u"sz", data.u8(format));
-        wordAttr(line, u"color", modern ? colorRef(data, offset) : indexedColor(data.u8(offset + 2)));
+        wordAttr(line, u"color", modern ? colorRef(data, 0) : indexedColor(data.u8(2)));
+    }
+}
+
+void writeCellBorders(QDomElement cell, Bytes defaults, const Properties &properties, qsizetype column)
+{
+    std::array<Bytes, 4> borders;
+    for (int side = 0; side < int(borders.size()); ++side) {
+        const int offset = side * 4;
+        // A zeroed TC80 slot leaves the edge to the row's table borders.
+        if (defaults.has(offset, 4) && defaults.u32(offset) != 0)
+            borders[side] = defaults.slice(offset, 4);
+    }
+    for (const auto &[code, data] : properties) {
+        if (code != 0xd620 && code != 0xd62f)
+            continue;
+        const int size = code == 0xd620 ? 4 : 8;
+        if (!data.has(0, 3 + size) || column < data.u8(0) || column >= data.u8(1))
+            continue;
+        for (int side = 0; side < int(borders.size()); ++side)
+            if (data.u8(2) & (1 << side))
+                borders[side] = data.slice(3, size);
+    }
+    QDomElement target;
+    for (int side = 0; side < int(borders.size()); ++side) {
+        if (borders[side].empty())
+            continue;
+        if (target.isNull())
+            target = wordElement(cell, u"tcBorders");
+        writeBorder(target, BorderNames[side], borders[side]);
+    }
+}
+
+void applyCellMargins(CellMargins &margins, Bytes data)
+{
+    if (!data.has(0, 6) || data.u8(3) != 3 || data.u16(4) > 31680)
+        return;
+    for (int side = 0; side < int(margins.size()); ++side)
+        if (data.u8(2) & (1 << side))
+            margins[side] = data.u16(4);
+}
+
+void writeCellMargins(QDomElement parent, QStringView name, const CellMargins &margins,
+                      const CellMargins &inherited = InheritedMargins)
+{
+    QDomElement target;
+    for (int side = 0; side < int(margins.size()); ++side) {
+        if (margins[side] < 0 || margins[side] == inherited[side])
+            continue;
+        if (target.isNull())
+            target = wordElement(parent, name);
+        auto edge = wordElement(target, BorderNames[side]);
+        wordAttr(edge, u"type", u"dxa"_s);
+        wordAttr(edge, u"w", margins[side]);
     }
 }
 
@@ -120,9 +175,20 @@ void DocTable::finish()
     std::sort(grid.begin(), grid.end());
     const auto &first = m_rows.first().properties;
     auto properties = wordElement(m_table, u"tblPr");
+    const auto preferred = property(first, 0xf614);
+    const int widthUnit = preferred.has(0, 3) ? preferred.u8(0) : 0;
+    const int preferredWidth = preferred.has(0, 3) ? preferred.u16(1) : 0;
+    const bool percentage = widthUnit == 2 && preferredWidth > 0;
     auto width = wordElement(properties, u"tblW");
-    wordAttr(width, u"type", u"dxa"_s);
-    wordAttr(width, u"w", grid.last());
+    wordAttr(width, u"type", widthUnit == 1 ? u"auto"_s : percentage ? u"pct"_s : u"dxa"_s);
+    wordAttr(width, u"w", widthUnit == 1 ? 0
+        : percentage || (widthUnit == 3 && preferredWidth > 0) ? preferredWidth : grid.last());
+    auto alignment = property(first, 0x548a);
+    if (!alignment.has(0, 2))
+        alignment = property(first, 0x5400);
+    const QStringList alignments{u"left"_s, u"center"_s, u"right"_s};
+    if (alignment.has(0, 2) && alignment.u16(0) < alignments.size())
+        wordValue(properties, u"jc", alignments.at(alignment.u16(0)));
     const auto indent = property(first, 0x9601);
     if (indent.has(0, 2)) {
         const auto gap = property(first, 0x9602);
@@ -132,10 +198,23 @@ void DocTable::finish()
     }
     const auto modern = property(first, 0xd613);
     const auto old = property(first, 0xd605);
-    if (!modern.empty() || !old.empty())
-        writeBorders(wordElement(properties, u"tblBorders"), modern.empty() ? old : modern, 6, !modern.empty());
+    const bool hasModernBorders = modern.has(0, 48);
+    const auto tableBorders = hasModernBorders ? modern : old;
+    const int step = hasModernBorders ? 8 : 4;
+    auto borders = wordElement(properties, u"tblBorders");
+    for (int side = 0; side < int(BorderNames.size()); ++side) {
+        if (tableBorders.has(side * step, step))
+            writeBorder(borders, BorderNames[side], tableBorders.slice(side * step, step));
+        else
+            wordAttr(wordElement(borders, BorderNames[side]), u"val", u"nil"_s);
+    }
     auto layout = wordElement(properties, u"tblLayout");
     wordAttr(layout, u"type", u"fixed"_s);
+    CellMargins tableMargins = InheritedMargins;
+    for (const auto &[code, data] : first)
+        if (code == 0xd634)
+            applyCellMargins(tableMargins, data);
+    writeCellMargins(properties, u"tblCellMar", tableMargins);
     auto gridNode = wordElement(m_table, u"tblGrid");
     for (qsizetype i = 1; i < grid.size(); ++i)
         wordAttr(wordElement(gridNode, u"gridCol"), u"w", grid[i] - grid[i - 1]);
@@ -143,6 +222,10 @@ void DocTable::finish()
     QSet<QPair<int, int>> merging;
     for (const auto &row : std::as_const(m_rows)) {
         QSet<QPair<int, int>> continued;
+        CellMargins rowMargins = tableMargins;
+        for (const auto &[code, data] : row.properties)
+            if (code == 0xd634)
+                applyCellMargins(rowMargins, data);
         auto tr = wordElement(m_table, u"tr");
         auto trPr = wordElement(tr, u"trPr");
         const auto height = property(row.properties, 0x9407);
@@ -174,9 +257,12 @@ void DocTable::finish()
                 wordValue(cellPr, u"vMerge", (flags & 0x60) == 0x60 ? u"restart"_s : u"continue"_s);
                 continued.insert(key);
             }
-            const auto borders = row.borders.value(i);
-            if (!borders.empty())
-                writeBorders(wordElement(cellPr, u"tcBorders"), borders, 4, false);
+            writeCellBorders(cellPr, row.borders.value(i), row.properties, i);
+            CellMargins margins = rowMargins;
+            for (const auto &[code, data] : row.properties)
+                if (code == 0xd632 && data.has(0, 2) && i >= data.u8(0) && i < data.u8(1))
+                    applyCellMargins(margins, data);
+            writeCellMargins(cellPr, u"tcMar", margins, tableMargins);
             const auto vertical = (flags >> 7) & 3;
             if (vertical == 1 || vertical == 2)
                 wordValue(cellPr, u"vAlign", vertical == 1 ? u"center"_s : u"bottom"_s);

@@ -37,13 +37,33 @@ struct ParagraphPageBreak
     QDomElement leading;
 };
 
+struct ThemeFonts
+{
+    ThemeFonts(const QDomDocument &theme = {}, const QDomElement &settings = {});
+    QString resolve(const QString &name, const QString &language) const;
+
+    struct Collection {
+        QString latin;
+        QString eastAsian;
+        QString complex;
+        QMap<QString, QString> scripts;
+    };
+    Collection major;
+    Collection minor;
+    QString eastAsianLanguage;
+    QString complexLanguage;
+};
+
 struct Styles
 {
-    explicit Styles(const QDomDocument &xml);
+    explicit Styles(const QDomDocument &xml, const ThemeFonts &theme = {}, QChar decimal = u'.',
+                    bool fixedAutoSpacing = false);
     void apply(const QString &id, Paragraph *paragraph, QTextCharFormat &text) const;
 
     QMap<QString, QDomElement> byId;
     StyleSheet model;
+    ThemeFonts theme;
+    QChar decimal;
     ImageLoader loadImage;
     std::function<QString(const QString &)> loadLink;
     std::function<int(NoteKind, int)> noteNumber;
@@ -61,7 +81,7 @@ bool simpleParagraph(const QDomElement &paragraph, const Styles &styles,
 void previewText(const QDomElement &element, QString &text);
 ParagraphPageBreak readParagraphPageBreak(const QDomElement &paragraph);
 void readParagraphStyle(const Styles &styles, const QDomElement &properties, Paragraph &paragraph);
-Numbering readNumbering(const QDomDocument &xml);
+Numbering readNumbering(const QDomDocument &xml, const Styles &styles);
 QList<Run> readDisplayRuns(const QDomElement &paragraph, const Styles &styles,
                           const QTextCharFormat &textFormat, const QDomElement &leadingPageBreak = {});
 QList<Run> readEditableRuns(const QDomElement &paragraph, const Styles &styles,

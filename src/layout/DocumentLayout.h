@@ -87,6 +87,7 @@ public:
         QList<PlacedPicture> pictures;
         QList<TableStroke> tableDiagonals;
         QList<TableStroke> tablePageBorders;
+        qreal splitTableBottom = 0; // In the section layout document coordinates.
         bool hasTableContinuation = false;
         QList<QLineF> tableGuides;
         QList<PlacedTable> floatingTables;
@@ -214,6 +215,7 @@ private:
             QTextTable *table;
             qreal availableWidth;
             bool hasVerticalMerge = false;
+            bool preserveFixedWidth = false;
             QRectF resizeBounds;
             struct ResizeGrid
             {
@@ -225,6 +227,7 @@ private:
             mutable std::optional<ResizeGrid> resizeGrid;
         };
         QList<EditableTable> editableTables;
+        QList<QPair<QTextTableCell, qreal>> splitCellPadding;
         QList<QPair<QTextTable *, QTextTableCell>> diagonalCells;
         struct TablePages
         {
@@ -324,6 +327,7 @@ private:
     mutable bool m_preeditDirty = false;
     mutable int m_sourceBlockCount = 0;
     QList<PageSection> m_sections;
+    mutable QList<QTextBlock> m_sectionStarts;
     QList<Table> m_tables;
     QList<QMarginsF> m_bodyMargins;
     mutable std::vector<LayoutGroup> m_groups;
@@ -371,7 +375,7 @@ private:
                                               const QTextBlockFormat &format, QSizeF bodySize, qreal cellWidth = 0) const;
     void createSectionLayout(const PageSection &section, LayoutGroup &group) const;
     QTextTable *appendLayoutTable(QTextCursor &cursor, const QTextTable &source, LayoutGroup &group,
-                                  qreal width, qreal em, int sourceOrigin = 0) const;
+                                  qreal width, qreal em, int sourceOrigin = 0, qreal sideMargin = 0) const;
     void updateProjectedCellHeight(const QTextBlock &source, const QTextCursor &projected) const;
     struct ProjectionUpdate
     {
@@ -393,8 +397,12 @@ private:
     const LayoutGroup::EditableTable *projectedTable(int position) const;
     void placeTableGridlines(const LayoutGroup &group, const QTextDocument &document, int pageCount, qreal height) const;
     void placeTableDiagonals(const LayoutGroup &group, const QTextDocument &document, int pageCount, qreal pageHeight) const;
+    static void resetSplitTablePadding(LayoutGroup &group);
     void placeTablePageBorders(LayoutGroup &group, const QTextDocument &document, qreal height) const;
     TablePageDecoration tablePageDecoration(const Page &page, const LayoutGroup &group) const;
+    const LayoutGroup::EditableTable::ResizeGrid &tableGrid(
+        const LayoutGroup::EditableTable &entry, const QAbstractTextDocumentLayout *layout) const;
+    int positionInWideTable(const Page &page, const LayoutGroup &group, QPointF point) const;
     void placeTableHandles(LayoutGroup &group, const QTextDocument &document, int pageCount, qreal pageHeight) const;
     std::shared_ptr<const FloatingTablePreview> createFloatingTable(const Table &table, const QTextDocument &parent,
                                                                     QSizeF available) const;

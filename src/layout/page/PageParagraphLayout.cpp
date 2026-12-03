@@ -162,7 +162,9 @@ bool DocumentLayout::updatePageParagraph(qsizetype index) const
     const auto format = displayBlockFormat(edit->source, group.availableSize.width());
     const auto projectedFormat = m_geometry.paragraph(format);
     if (projectedFormat.lineHeightType() != block.blockFormat().lineHeightType()
-        || projectedFormat.lineHeight() != block.blockFormat().lineHeight())
+        || projectedFormat.lineHeight() != block.blockFormat().lineHeight()
+        || projectedFormat.topMargin() != block.blockFormat().topMargin()
+        || projectedFormat.bottomMargin() != block.blockFormat().bottomMargin())
         return false;
     const QPointF origin = document.documentLayout()->blockBoundingRect(block).topLeft();
     const auto *previous = block.layout();

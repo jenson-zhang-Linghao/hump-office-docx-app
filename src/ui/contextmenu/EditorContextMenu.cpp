@@ -42,6 +42,10 @@ QMenu &submenu(QMenu &menu, const QIcon &artwork, QStringView title, bool enable
 
 void PagedEditor::contextMenuEvent(QContextMenuEvent *event)
 {
+    if (event->reason() == QContextMenuEvent::Mouse && !isOnPaper(event->pos())) {
+        event->accept();
+        return;
+    }
     finishComposition();
     if (event->reason() == QContextMenuEvent::Mouse)
         selectForContextMenu(event->pos());

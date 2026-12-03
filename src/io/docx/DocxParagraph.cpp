@@ -5,6 +5,7 @@
 #include "editor/qt/DocumentBlock.h"
 #include "model/inline/InlineTypography.h"
 
+#include <QLocale>
 #include <QRegularExpression>
 #include <QSet>
 #include <algorithm>
@@ -27,7 +28,63 @@ static QBrush shading(const QDomElement &properties)
     return fill.isValid() ? QBrush(fill) : QBrush{};
 }
 
-static void readRunProperties(const QDomElement &properties, QTextCharFormat &format)
+ThemeFonts::ThemeFonts(const QDomDocument &theme, const QDomElement &settings)
+{
+    const auto drawing = [](const QDomElement &element, QStringView name) {
+        return localName(element.tagName()) == name
+            && (elementNamespace(element) == u"http://schemas.openxmlformats.org/drawingml/2006/main"
+                || elementNamespace(element) == u"http://purl.oclc.org/ooxml/drawingml/main");
+    };
+    const auto drawingChild = [&](const QDomElement &parent, QStringView name) {
+        for (auto node = parent.firstChildElement(); !node.isNull(); node = node.nextSiblingElement()) {
+            if (drawing(node, name))
+                return node;
+        }
+        return QDomElement{};
+    };
+    const auto scheme = drawingChild(drawingChild(theme.documentElement(), u"themeElements"), u"fontScheme");
+    for (auto [fonts, name] : {std::pair{&major, u"majorFont"}, std::pair{&minor, u"minorFont"}}) {
+        const auto family = drawingChild(scheme, name);
+        const auto typeface = [&](QStringView slot) {
+            return drawingChild(family, slot).attribute(u"typeface"_s);
+        };
+        fonts->latin = typeface(u"latin");
+        fonts->eastAsian = typeface(u"ea");
+        fonts->complex = typeface(u"cs");
+        for (auto node = family.firstChildElement(); !node.isNull(); node = node.nextSiblingElement()) {
+            if (drawing(node, u"font"))
+                fonts->scripts.insert(node.attribute(u"script"_s), node.attribute(u"typeface"_s));
+        }
+    }
+    const auto languages = child(settings, u"themeFontLang");
+    eastAsianLanguage = attr(languages, u"eastAsia");
+    complexLanguage = attr(languages, u"bidi");
+}
+
+QString ThemeFonts::resolve(const QString &name, const QString &language) const
+{
+    const auto *fonts = name.startsWith(u"major") ? &major : name.startsWith(u"minor") ? &minor : nullptr;
+    if (!fonts)
+        return {};
+    const auto slot = QStringView(name).sliced(5);
+    if (slot == u"Ascii" || slot == u"HAnsi")
+        return fonts->latin;
+    if (slot != u"EastAsia" && slot != u"Bidi")
+        return {};
+    const auto &defined = slot == u"EastAsia" ? fonts->eastAsian : fonts->complex;
+    if (!defined.isEmpty())
+        return defined;
+    const auto &inherited = slot == u"EastAsia" ? eastAsianLanguage : complexLanguage;
+    const auto locale = language.isEmpty() ? inherited : language;
+    if (!locale.isEmpty()) {
+        const auto script = QLocale::scriptToCode(QLocale(locale).script());
+        if (const auto family = fonts->scripts.value(script); !family.isEmpty())
+            return family;
+    }
+    return {};
+}
+
+static void readRunProperties(const QDomElement &properties, QTextCharFormat &format, const ThemeFonts &theme)
 {
     const auto bold = child(properties, u"b");
     const auto italic = child(properties, u"i");
@@ -42,24 +99,39 @@ static void readRunProperties(const QDomElement &properties, QTextCharFormat &fo
     if (!strike.isNull())
         format.setFontStrikeOut(enabled(strike));
 
-    const int halfPoints = integer(child(properties, u"sz"), u"val", 0);
-    if (halfPoints > 0)
-        format.setFontPointSize(qBound(1, halfPoints, 400) / 2.0);
+    const qreal size = halfPoints(child(properties, u"sz"), u"val");
+    if (size > 0)
+        format.setFontPointSize(qBound(1.0, size, 400.0) / 2.0);
     const int scale = integer(child(properties, u"w"), u"val", 0);
     if (scale > 0)
         format.setFontStretch(qBound(1, scale, 600));
+    const auto spacing = child(properties, u"spacing");
+    if (!spacing.isNull()) {
+        format.setFontLetterSpacingType(QFont::AbsoluteSpacing);
+        format.setFontLetterSpacing(qBound(-31680.0, twips(spacing, u"val"), 31680.0) * Twip);
+    }
     const auto fonts = child(properties, u"rFonts");
-    const auto eastAsianFont = attr(fonts, u"eastAsia");
+    const auto hint = attr(fonts, u"hint");
+    if (!hint.isEmpty())
+        format.setProperty(DocumentBlock::FontHint, hint);
+    const auto language = child(properties, u"lang");
+    const auto font = [&](QStringView key, QStringView themeKey, QStringView script) {
+        const auto themed = theme.resolve(attr(fonts, themeKey), attr(language, script));
+        return themed.isEmpty() ? attr(fonts, key) : themed;
+    };
+    const auto eastAsianFont = font(u"eastAsia", u"eastAsiaTheme", u"eastAsia");
     if (!eastAsianFont.isEmpty())
         format.setProperty(DocumentBlock::EastAsianFont, eastAsianFont);
-    auto latinFont = attr(fonts, u"ascii");
-    if (latinFont.isEmpty())
-        latinFont = attr(fonts, u"hAnsi");
+    const auto ascii = font(u"ascii", u"asciiTheme", u"val");
+    const auto hAnsi = font(u"hAnsi", u"hAnsiTheme", u"val");
+    const auto latinFont = ascii.isEmpty() ? hAnsi : ascii;
+    auto complexFont = font(u"cs", u"cstheme", u"bidi");
+    if (complexFont.isEmpty())
+        complexFont = theme.resolve(attr(fonts, u"csTheme"), attr(language, u"bidi"));
     if (!latinFont.isEmpty())
         format.setProperty(DocumentBlock::LatinFont, latinFont);
     QStringList families;
-    for (const auto key : {u"ascii", u"hAnsi", u"eastAsia", u"cs"}) {
-        const auto family = attr(fonts, key);
+    for (const auto &family : {ascii, hAnsi, eastAsianFont, complexFont}) {
         if (!family.isEmpty() && !families.contains(family))
             families.append(family);
     }
@@ -92,9 +164,10 @@ static void readRunProperties(const QDomElement &properties, QTextCharFormat &fo
         format.setFontCapitalization(enabled(smallCaps) ? QFont::SmallCaps : QFont::MixedCase);
     const auto asian = child(properties, u"eastAsianLayout");
     const auto fit = child(properties, u"fitText");
-    if (!fit.isNull() && integer(fit, u"val", 0) > 0) {
+    const qreal fitWidth = twips(fit, u"val");
+    if (fitWidth > 0) {
         format.setProperty(InlineTypography::Kind, int(InlineLayout::FitWidth));
-        format.setProperty(InlineTypography::Option, QString::number(integer(fit, u"val", 0) * Twip));
+        format.setProperty(InlineTypography::Option, QString::number(fitWidth * Twip));
     } else if (!asian.isNull()) {
         const auto brackets = attr(asian, u"combineBrackets");
         const auto active = [&](QStringView name) {
@@ -118,7 +191,7 @@ static void readRunProperties(const QDomElement &properties, QTextCharFormat &fo
         format.setVerticalAlignment(QTextCharFormat::AlignNormal);
 }
 
-static void readBlockProperties(const QDomElement &properties, QTextBlockFormat &format)
+static void readBlockProperties(const QDomElement &properties, QTextBlockFormat &format, QChar decimal)
 {
     for (const auto &[name, key] : {std::pair{u"contextualSpacing", DocumentBlock::ContextualSpacing},
                                     {u"autoSpaceDE", DocumentBlock::AutoSpaceLetters},
@@ -139,12 +212,24 @@ static void readBlockProperties(const QDomElement &properties, QTextBlockFormat 
 
     const auto spacing = child(properties, u"spacing");
     if (!attr(spacing, u"before").isEmpty())
-        format.setTopMargin(qBound(0, integer(spacing, u"before", 0), 14400) * Twip);
+        format.setTopMargin(qBound(0.0, twips(spacing, u"before"), 14400.0) * Twip);
     if (!attr(spacing, u"after").isEmpty())
-        format.setBottomMargin(qBound(0, integer(spacing, u"after", 0), 14400) * Twip);
-    const int line = qBound(0, integer(spacing, u"line", 0), 14400);
+        format.setBottomMargin(qBound(0.0, twips(spacing, u"after"), 14400.0) * Twip);
+    for (const auto &[name, key] : {std::pair{u"beforeAutospacing", DocumentBlock::BeforeAutoSpacing},
+                                    {u"afterAutospacing", DocumentBlock::AfterAutoSpacing}}) {
+        const auto value = attr(spacing, name);
+        if (!value.isEmpty())
+            format.setProperty(key, value == u"1" || value == u"true" || value == u"on");
+    }
+    for (const auto &[name, key] : {std::pair{u"beforeLines", DocumentBlock::BeforeSpacingLines},
+                                    {u"afterLines", DocumentBlock::AfterSpacingLines}}) {
+        if (!wordAttribute(spacing, name).isNull())
+            format.setProperty(key, qBound(0, integer(spacing, name, 0), 10000));
+    }
+    const auto rule = attr(spacing, u"lineRule");
+    const qreal line = qBound(0.0, rule == u"exact" || rule == u"atLeast"
+        ? twips(spacing, u"line") : qreal(integer(spacing, u"line", 0)), 14400.0);
     if (line > 0) {
-        const QString rule = attr(spacing, u"lineRule");
         if (rule == u"exact")
             format.setLineHeight(line * Twip, QTextBlockFormat::FixedHeight);
         else if (rule == u"atLeast")
@@ -155,9 +240,9 @@ static void readBlockProperties(const QDomElement &properties, QTextBlockFormat 
     const auto indent = child(properties, u"ind");
     if (!indent.isNull()) {
         if (!attr(indent, u"start").isEmpty() || !attr(indent, u"left").isEmpty())
-            format.setLeftMargin(qBound(-7200, integer(indent, u"start", integer(indent, u"left", 0)), 14400) * Twip);
+            format.setLeftMargin(qBound(-7200.0, twips(indent, u"start", twips(indent, u"left")), 14400.0) * Twip);
         if (!attr(indent, u"end").isEmpty() || !attr(indent, u"right").isEmpty())
-            format.setRightMargin(qBound(-7200, integer(indent, u"end", integer(indent, u"right", 0)), 14400) * Twip);
+            format.setRightMargin(qBound(-7200.0, twips(indent, u"end", twips(indent, u"right")), 14400.0) * Twip);
         if (!attr(indent, u"hangingChars").isEmpty()) {
             format.setProperty(DocumentBlock::FirstLineChars, -qBound(0, integer(indent, u"hangingChars", 0), 10000));
             format.setTextIndent(0);
@@ -165,10 +250,10 @@ static void readBlockProperties(const QDomElement &properties, QTextBlockFormat 
             format.setProperty(DocumentBlock::FirstLineChars, qBound(0, integer(indent, u"firstLineChars", 0), 10000));
             format.setTextIndent(0);
         } else if (!attr(indent, u"firstLine").isEmpty() || !attr(indent, u"hanging").isEmpty()) {
-            const int twips = attr(indent, u"hanging").isEmpty()
-                ? integer(indent, u"firstLine", 0) : -qBound(0, integer(indent, u"hanging", 0), 14400);
+            const qreal inset = attr(indent, u"hanging").isEmpty()
+                ? twips(indent, u"firstLine") : -qBound(0.0, twips(indent, u"hanging"), 14400.0);
             format.clearProperty(DocumentBlock::FirstLineChars);
-            format.setTextIndent(qBound(-14400, twips, 14400) * Twip);
+            format.setTextIndent(qBound(-14400.0, inset, 14400.0) * Twip);
         }
     }
     const auto tabs = child(properties, u"tabs");
@@ -177,7 +262,7 @@ static void readBlockProperties(const QDomElement &properties, QTextBlockFormat 
         for (auto tab = tabs.firstChildElement(); !tab.isNull(); tab = tab.nextSiblingElement()) {
             if (!isWord(tab, u"tab"))
                 continue;
-            const qreal offset = integer(tab, u"pos", 0) * Twip;
+            const qreal offset = twips(tab, u"pos") * Twip;
             const auto align = attr(tab, u"val");
             if (align == u"bar")
                 continue;
@@ -186,7 +271,7 @@ static void readBlockProperties(const QDomElement &properties, QTextBlockFormat 
                 continue;
             const auto type = align == u"center" ? QTextOption::CenterTab : align == u"right" ? QTextOption::RightTab
                 : align == u"decimal" ? QTextOption::DelimiterTab : QTextOption::LeftTab;
-            positions.append(QTextOption::Tab(offset, type, u'.'));
+            positions.append(QTextOption::Tab(offset, type, decimal));
         }
         std::sort(positions.begin(), positions.end(),
                   [](const auto &left, const auto &right) { return left.position < right.position; });
@@ -222,7 +307,7 @@ static void readNumberingReference(const QDomElement &properties, std::optional<
         numbering = NumberingReference{id, integer(child(entry, u"ilvl"), u"val", numbering ? numbering->level : 0)};
 }
 
-static NumberingLevel readNumberingLevel(const QDomElement &level)
+static NumberingLevel readNumberingLevel(const QDomElement &level, const Styles &styles)
 {
     NumberingLevel result;
     result.start = integer(child(level, u"start"), u"val", 1);
@@ -236,12 +321,12 @@ static NumberingLevel readNumberingLevel(const QDomElement &level)
     const auto style = attr(child(level, u"pStyle"), u"val");
     if (style.startsWith(u"Heading", Qt::CaseInsensitive))
         result.heading = qBound(0, style.mid(7).toInt(), 9);
-    readBlockProperties(child(level, u"pPr"), result.paragraphFormat);
-    readRunProperties(child(level, u"rPr"), result.runFormat);
+    readBlockProperties(child(level, u"pPr"), result.paragraphFormat, styles.decimal);
+    readRunProperties(child(level, u"rPr"), result.runFormat, styles.theme);
     return result;
 }
 
-Numbering readNumbering(const QDomDocument &xml)
+Numbering readNumbering(const QDomDocument &xml, const Styles &styles)
 {
     Numbering result;
     const auto root = xml.documentElement();
@@ -261,7 +346,7 @@ Numbering readNumbering(const QDomDocument &xml)
             names.insert(id, name);
         for (auto level = entry.firstChildElement(); !level.isNull(); level = level.nextSiblingElement()) {
             if (isWord(level, u"lvl"))
-                levels.insert(integer(level, u"ilvl", 0), readNumberingLevel(level));
+                levels.insert(integer(level, u"ilvl", 0), readNumberingLevel(level, styles));
         }
     }
     for (auto entry = root.firstChildElement(); !entry.isNull(); entry = entry.nextSiblingElement()) {
@@ -279,7 +364,7 @@ Numbering readNumbering(const QDomDocument &xml)
             auto &level = levels[index];
             const auto replacement = child(change, u"lvl");
             if (!replacement.isNull())
-                level = readNumberingLevel(replacement);
+                level = readNumberingLevel(replacement, styles);
             level.start = integer(child(change, u"startOverride"), u"val", level.start);
         }
         result.lists.insert(id, std::move(levels));
@@ -289,14 +374,17 @@ Numbering readNumbering(const QDomDocument &xml)
     return result;
 }
 
-Styles::Styles(const QDomDocument &xml)
+Styles::Styles(const QDomDocument &xml, const ThemeFonts &fonts, QChar delimiter, bool fixedAutoSpacing)
+    : theme(fonts), decimal(delimiter)
 {
     const auto root = xml.documentElement();
     const auto defaults = child(root, u"docDefaults");
     const auto paragraphDefaults = child(child(defaults, u"pPrDefault"), u"pPr");
-    readBlockProperties(paragraphDefaults, model.paragraphDefaults);
+    readBlockProperties(paragraphDefaults, model.paragraphDefaults, decimal);
+    if (fixedAutoSpacing)
+        model.paragraphDefaults.setProperty(DocumentBlock::FixedAutoSpacing, true);
     readNumberingReference(paragraphDefaults, model.numberingDefaults);
-    readRunProperties(child(child(defaults, u"rPrDefault"), u"rPr"), model.runDefaults);
+    readRunProperties(child(child(defaults, u"rPrDefault"), u"rPr"), model.runDefaults, theme);
     for (auto item = root.firstChildElement(); !item.isNull(); item = item.nextSiblingElement()) {
         if (!isWord(item, u"style"))
             continue;
@@ -328,10 +416,10 @@ void Styles::apply(const QString &id, Paragraph *paragraph, QTextCharFormat &tex
     for (const auto &style : chain) {
         if (paragraph) {
             const auto properties = child(style, u"pPr");
-            readBlockProperties(properties, paragraph->format);
+            readBlockProperties(properties, paragraph->format, decimal);
             readNumberingReference(properties, paragraph->numbering);
         }
-        readRunProperties(child(style, u"rPr"), text);
+        readRunProperties(child(style, u"rPr"), text, theme);
     }
 }
 
@@ -340,7 +428,8 @@ static bool simpleRun(const QDomElement &run, bool deleted = false, const QDomEl
     for (auto item = run.firstChildElement(); !item.isNull(); item = item.nextSiblingElement()) {
         if (item == leadingPageBreak
             || isWord(item, u"rPr") || isWord(item, deleted ? u"delText" : u"t") || isWord(item, u"tab") || isWord(item, u"cr")
-            || isWord(item, u"lastRenderedPageBreak") || isWord(item, u"noBreakHyphen"))
+            || isWord(item, u"lastRenderedPageBreak") || isWord(item, u"noBreakHyphen")
+            || isWord(item, u"softHyphen"))
             continue;
         if (isWord(item, u"br") && (attr(item, u"type").isEmpty() || attr(item, u"type") == u"textWrapping")
             && attr(item, u"clear").isEmpty())
@@ -611,6 +700,8 @@ static QString runText(const QDomElement &run, bool deleted = false, const QDomE
             result += u'\t';
         else if (isWord(item, u"noBreakHyphen"))
             result += u'\u2011';
+        else if (isWord(item, u"softHyphen"))
+            result += u'\u00ad';
         else if (item != leadingPageBreak && (isWord(item, u"br") || isWord(item, u"cr")))
             result += QChar::LineSeparator;
     }
@@ -625,8 +716,15 @@ void previewText(const QDomElement &element, QString &text)
         text += element.text().left(100 - text.size());
         return;
     }
-    for (auto item = element.firstChildElement(); !item.isNull() && text.size() < 100; item = item.nextSiblingElement())
+    if (isAlternateContent(element)) {
+        previewText(alternateBranch(element), text);
+        return;
+    }
+    for (const auto &item : compatibleChildren(element)) {
+        if (text.size() >= 100)
+            break;
         previewText(item, text);
+    }
 }
 
 static bool isPageBreak(const QDomElement &item)
@@ -672,9 +770,9 @@ void readParagraphStyle(const Styles &styles, const QDomElement &properties, Par
     const auto style = attr(child(properties, u"pStyle"), u"val");
     paragraph.styleId = style.isEmpty() ? styles.model.defaultParagraph : style;
     styles.apply(paragraph.styleId, &paragraph, paragraph.textFormat);
-    readBlockProperties(properties, paragraph.format);
+    readBlockProperties(properties, paragraph.format, styles.decimal);
     readNumberingReference(properties, paragraph.numbering);
-    readRunProperties(child(properties, u"rPr"), paragraph.textFormat);
+    readRunProperties(child(properties, u"rPr"), paragraph.textFormat, styles.theme);
 }
 
 static QTextCharFormat readRunStyle(const Styles &styles, const QDomElement &run, QTextCharFormat format,
@@ -687,7 +785,7 @@ static QTextCharFormat readRunStyle(const Styles &styles, const QDomElement &run
             styles.apply(styleId, nullptr, format);
         format.setProperty(DocumentBlock::CharacterStyle, styleId);
     }
-    readRunProperties(properties, format);
+    readRunProperties(properties, format, styles.theme);
     return format;
 }
 
@@ -746,32 +844,20 @@ QList<Run> readDisplayRuns(const QDomElement &paragraph, const Styles &styles,
         auto field = fields.takeLast();
         append(applyPageField(field.instruction, std::move(field.result), field.format));
     };
-    constexpr auto CompatibilityNs = u"http://schemas.openxmlformats.org/markup-compatibility/2006";
     const auto displayDrawing = [&](const QDomElement &token) -> PictureRef {
         if (isWord(token, u"drawing"))
             return readPicture(token, styles);
         if (isWord(token, u"object") || isWord(token, u"pict"))
             return readLegacyPicturePreview(token, styles);
-        if (localName(token.tagName()) != u"AlternateContent" || elementNamespace(token) != CompatibilityNs)
-            return {};
-        for (auto choice = token.firstChildElement(); !choice.isNull(); choice = choice.nextSiblingElement()) {
-            if (elementNamespace(choice) == CompatibilityNs
-                && (localName(choice.tagName()) == u"Choice" || localName(choice.tagName()) == u"Fallback")) {
-                if (const auto picture = readPicture(child(choice, u"drawing"), styles))
-                    return picture;
-                if (const auto picture = readLegacyPicturePreview(child(choice, u"pict"), styles))
-                    return picture;
-            }
-        }
         return {};
     };
     const auto visit = [&](auto &&self, const QDomElement &container) -> void {
-        for (auto item = container.firstChildElement(); !item.isNull(); item = item.nextSiblingElement()) {
+        for (const auto &item : compatibleChildren(container)) {
             if (isWord(item, u"fldSimple")) {
                 append(applyPageField(attr(item, u"instr"), readDisplayRuns(item, styles, baseFormat), baseFormat));
             } else if (isWord(item, u"r")) {
                 const auto format = readRunStyle(styles, item, baseFormat);
-                for (auto token = item.firstChildElement(); !token.isNull(); token = token.nextSiblingElement()) {
+                for (const auto &token : compatibleChildren(item)) {
                     if (isWord(token, u"fldChar")) {
                         const auto type = attr(token, u"fldCharType");
                         if (type == u"begin")
@@ -785,8 +871,8 @@ QList<Run> readDisplayRuns(const QDomElement &paragraph, const Styles &styles,
                             fields.last().instruction += token.text();
                     } else if (isWord(token, u"t")) {
                         append({{token.text(), format, PageField::None, {}}});
-                    } else if (isWord(token, u"noBreakHyphen")) {
-                        append({{QString(u'\u2011'), format, PageField::None, {}}});
+                    } else if (isWord(token, u"noBreakHyphen") || isWord(token, u"softHyphen")) {
+                        append({{QString(isWord(token, u"softHyphen") ? u'\u00ad' : u'\u2011'), format, PageField::None, {}}});
                     } else if (isWord(token, u"tab") || isWord(token, u"ptab")) {
                         append({{QString(u'\t'), format, PageField::None, {}}});
                     } else if (token != leadingPageBreak && (isWord(token, u"br") || isWord(token, u"cr"))) {
@@ -1068,28 +1154,43 @@ static QDomElement writeRun(QDomDocument &xml, const Run &run, const QList<RunSo
         setProperty(xml, properties, u"sz", size, RunOrder);
         setProperty(xml, properties, u"szCs", size, RunOrder);
     }
+    if (format.property(QTextFormat::FontLetterSpacing) != original.property(QTextFormat::FontLetterSpacing)
+        && format.fontLetterSpacingType() == QFont::AbsoluteSpacing)
+        setProperty(xml, properties, u"spacing", QString::number(qRound(format.fontLetterSpacing() / Twip)), RunOrder);
     const int stretch = format.intProperty(QTextFormat::FontStretch);
     if (stretch != original.intProperty(QTextFormat::FontStretch))
         setProperty(xml, properties, u"w", QString::number(stretch > 0 ? stretch : 100), RunOrder);
     const auto families = format.fontFamilies().toStringList();
+    const auto east = format.stringProperty(DocumentBlock::EastAsianFont);
+    const auto latin = format.stringProperty(DocumentBlock::LatinFont);
     if (!families.isEmpty() && (families != original.fontFamilies().toStringList()
-        || format.property(DocumentBlock::EastAsianFont) != original.property(DocumentBlock::EastAsianFont))) {
-        auto fonts = child(properties, u"rFonts");
-        if (fonts.isNull()) {
-            fonts = createWord(xml, u"rFonts");
-            const auto style = child(properties, u"rStyle");
-            if (style.isNull())
-                properties.insertBefore(fonts, properties.firstChild());
-            else
-                properties.insertAfter(fonts, style);
-        }
+        || east != original.stringProperty(DocumentBlock::EastAsianFont)
+        || latin != original.stringProperty(DocumentBlock::LatinFont))) {
+        auto fonts = ensureProperty(xml, properties, u"rFonts", RunOrder);
         for (const auto name : {u"asciiTheme", u"hAnsiTheme", u"eastAsiaTheme", u"cstheme", u"csTheme"}) {
             auto attribute = wordAttribute(fonts, name);
             if (!attribute.isNull())
                 fonts.removeAttributeNode(attribute);
         }
-        for (const auto name : {u"ascii", u"hAnsi", u"eastAsia", u"cs"})
+        for (const auto name : {u"ascii", u"hAnsi", u"cs"})
             setAttr(fonts, name, families.first());
+        if (!latin.isEmpty()) {
+            setAttr(fonts, u"ascii", latin);
+            setAttr(fonts, u"hAnsi", latin);
+        }
+        setAttr(fonts, u"eastAsia", east.isEmpty() ? families.first() : east);
+    }
+    const auto hint = format.stringProperty(DocumentBlock::FontHint);
+    if (hint != original.stringProperty(DocumentBlock::FontHint)) {
+        if (!hint.isEmpty()) {
+            auto fonts = ensureProperty(xml, properties, u"rFonts", RunOrder);
+            setAttr(fonts, u"hint", hint);
+        } else {
+            auto fonts = child(properties, u"rFonts");
+            auto attribute = wordAttribute(fonts, u"hint");
+            if (!attribute.isNull())
+                fonts.removeAttributeNode(attribute);
+        }
     }
     if (format.foreground() != original.foreground()) {
         const auto ink = format.foreground();
@@ -1164,9 +1265,11 @@ static QDomElement writeRun(QDomDocument &xml, const Run &run, const QList<RunSo
         segment.clear();
     };
     for (const auto character : run.text) {
-        if (character == u'\t' || character == QChar::LineSeparator || character == u'\u2011') {
+        if (character == u'\t' || character == QChar::LineSeparator || character == u'\u2011' || character == u'\u00ad') {
             flush();
-            result.appendChild(createWord(xml, character == u'\t' ? u"tab" : character == u'\u2011' ? u"noBreakHyphen" : u"br"));
+            const auto tag = character == u'\t' ? u"tab" : character == u'\u2011' ? u"noBreakHyphen"
+                : character == u'\u00ad' ? u"softHyphen" : u"br";
+            result.appendChild(createWord(xml, tag));
         } else {
             segment += character;
         }
@@ -1279,12 +1382,16 @@ QDomElement writeParagraph(QDomDocument &xml, const Paragraph &paragraph, const 
     const auto &originalSpacing = source ? original : paragraphDefaults;
     for (const auto &[before, margin, oldMargin] : {std::tuple{true, format.topMargin(), originalSpacing.topMargin()},
                                                    {false, format.bottomMargin(), originalSpacing.bottomMargin()}}) {
-        if (margin == oldMargin)
+        const auto key = before ? DocumentBlock::BeforeSpacingLines : DocumentBlock::AfterSpacingLines;
+        const auto automatic = before ? DocumentBlock::BeforeAutoSpacing : DocumentBlock::AfterAutoSpacing;
+        if (margin == oldMargin && format.property(key) == originalSpacing.property(key)
+            && format.property(automatic) == originalSpacing.property(automatic))
             continue;
         auto spacing = ensureProperty(xml, properties, u"spacing", ParagraphOrder);
         setAttr(spacing, before ? u"before" : u"after", twips(margin));
-        clearAttribute(spacing, before ? u"beforeLines" : u"afterLines");
-        setAttr(spacing, before ? u"beforeAutospacing" : u"afterAutospacing", u"0"_s);
+        setAttr(spacing, before ? u"beforeLines" : u"afterLines", QString::number(format.intProperty(key)));
+        setAttr(spacing, before ? u"beforeAutospacing" : u"afterAutospacing",
+                format.boolProperty(automatic) ? u"1"_s : u"0"_s);
     }
     if (format.lineHeight() != originalSpacing.lineHeight() || format.lineHeightType() != originalSpacing.lineHeightType()) {
         auto spacing = ensureProperty(xml, properties, u"spacing", ParagraphOrder);

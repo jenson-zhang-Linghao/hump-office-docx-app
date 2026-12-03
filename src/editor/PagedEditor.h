@@ -393,6 +393,7 @@ private:
     qreal scale() const { return actualSizeScale() * m_zoom / 100.0; }
     int pageAtViewportY(qreal y) const;
     QPointF pageOrigin(int index) const;
+    bool isOnPaper(QPointF point) const;
     int positionAt(QPointF point) const;
     int selectionPositionAt(QPointF point) const;
     void selectTextAt(QPointF point, bool extend);

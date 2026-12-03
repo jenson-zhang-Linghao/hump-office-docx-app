@@ -1,7 +1,9 @@
 #include "layout/DocumentLayout.h"
 #include "model/reference/References.h"
+#include "editor/qt/DocumentAdapter.h"
 #include "editor/qt/DocumentBlock.h"
 #include "layout/table/TableLayout.h"
+#include "layout/table/TableWidths.h"
 #include "model/table/CellBorders.h"
 
 #include <QAbstractTextDocumentLayout>
@@ -36,10 +38,16 @@ CellParagraph fitCellParagraph(QTextBlockFormat format, qreal textWidth, qreal e
 }
 
 QTextTable *DocumentLayout::appendLayoutTable(QTextCursor &cursor, const QTextTable &source,
-                                             LayoutGroup &group, qreal width, qreal em, int sourceOrigin) const
+                                             LayoutGroup &group, qreal width, qreal em, int sourceOrigin,
+                                             qreal sideMargin) const
 {
     QList<QTextTableCell> diagonalCells;
     bool hasVerticalMerge = false;
+    const auto format = source.format();
+    const auto sourceTable = format.property(DocumentAdapter::SourceTable);
+    const bool preserveFixedWidth = sourceTable.isValid() && sourceTable.toInt() >= 0
+        && !format.hasProperty(TableFloatingPlacement) && TableWidths::isCenteredFixed(format)
+        && source.parentFrame() == source.document()->rootFrame();
     TableLayout tableLayout(m_geometry);
     auto *projected = tableLayout.appendEditable(cursor, source, width, em,
         [&](QTextCursor &text, const QTextTableCell &from, const QTextTableCell &to, qreal textWidth) {
@@ -70,8 +78,9 @@ QTextTable *DocumentLayout::appendLayoutTable(QTextCursor &cursor, const QTextTa
                 group.hasFloatingPictures |= mapping.hasFloatingPictures;
                 group.appendParagraph(std::move(mapping));
             }
-        });
-    group.editableTables.append({source.firstPosition() - sourceOrigin, projected, width, hasVerticalMerge});
+        }, preserveFixedWidth ? sideMargin : 0);
+    group.editableTables.append({source.firstPosition() - sourceOrigin, projected, width,
+                                 hasVerticalMerge, preserveFixedWidth});
     for (const auto &cell : diagonalCells)
         group.diagonalCells.append({projected, cell});
     return projected;
@@ -99,6 +108,8 @@ void DocumentLayout::createSectionLayout(const PageSection &section, LayoutGroup
     frame.setTopMargin(m_geometry.length(section.margins.top()));
     frame.setRightMargin(m_geometry.length(section.margins.right()));
     frame.setBottomMargin(m_geometry.length(section.margins.bottom()));
+    frame.setProperty(DocumentAdapter::CharacterSpacingControl,
+                      m_body.rootFrame()->frameFormat().intProperty(DocumentAdapter::CharacterSpacingControl));
     document->rootFrame()->setFrameFormat(frame);
 
     QTextCursor cursor(document.get());
@@ -106,6 +117,7 @@ void DocumentLayout::createSectionLayout(const PageSection &section, LayoutGroup
     bool newBlock = true;
     const qreal width = section.paper.width() - section.margins.left() - section.margins.right();
     const qreal height = section.paper.height() - section.margins.top() - section.margins.bottom();
+    const qreal sideMargin = qMin(section.margins.left(), section.margins.right());
     TableLayout tableLayout(m_geometry);
     const QFont defaultFont = m_body.defaultFont();
     const qreal em = QFontMetricsF(defaultFont, &m_device).height();
@@ -138,7 +150,7 @@ void DocumentLayout::createSectionLayout(const PageSection &section, LayoutGroup
             if (auto floating = createFloatingTable(*source, *document, QSizeF(width, height), em)) {
                 appendFloating(source->firstPosition(), source->lastPosition() + 1 - source->firstPosition(), std::move(floating));
             } else {
-                appendLayoutTable(cursor, *source, group, width, em);
+                appendLayoutTable(cursor, *source, group, width, em, 0, sideMargin);
                 newBlock = true;
             }
             block = m_body.findBlock(source->lastPosition() + 1);
@@ -155,7 +167,7 @@ void DocumentLayout::createSectionLayout(const PageSection &section, LayoutGroup
                     continue;
                 }
             }
-            auto *table = tableLayout.appendPreview(cursor, source, width, height);
+            auto *table = tableLayout.appendPreview(cursor, source, width, height, sideMargin);
             group.appendParagraph({block.position(), block.length(), {}, table});
             cursor.setPosition(table->lastPosition() + 1);
             block = block.next();
@@ -284,8 +296,11 @@ std::optional<DocumentLayout::ProjectionUpdate> DocumentLayout::updateProjectedP
     edit.setPosition(target.position() + oldLength - 1, QTextCursor::KeepAnchor);
     edit.removeSelectedText();
     auto targetFormat = target.blockFormat();
-    if (lineFormat.lineHeightType() != targetFormat.lineHeightType() || lineFormat.lineHeight() != targetFormat.lineHeight()) {
+    if (lineFormat.lineHeightType() != targetFormat.lineHeightType() || lineFormat.lineHeight() != targetFormat.lineHeight()
+        || lineFormat.topMargin() != targetFormat.topMargin() || lineFormat.bottomMargin() != targetFormat.bottomMargin()) {
         targetFormat.setLineHeight(lineFormat.lineHeight(), lineFormat.lineHeightType());
+        targetFormat.setTopMargin(lineFormat.topMargin());
+        targetFormat.setBottomMargin(lineFormat.bottomMargin());
         edit.setBlockFormat(targetFormat);
     }
     appendProjectedText(edit, source, format, next, group.availableSize, next.cellWidth);

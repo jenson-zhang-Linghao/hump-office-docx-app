@@ -275,6 +275,11 @@ int PagedEditor::pageAtViewportY(qreal y) const
     return low;
 }
 
+bool PagedEditor::isOnPaper(QPointF point) const
+{
+    return viewPage(pageAtViewportY(point.y()) + 1).paper.contains(point);
+}
+
 QRectF PagedEditor::toViewport(const DocumentLayout::CursorLocation &location) const
 {
     if (m_layout.pages().isEmpty())
@@ -687,8 +692,17 @@ void PagedEditor::alignText(Qt::Alignment alignment)
     formatParagraph(format);
 }
 
-void PagedEditor::formatParagraph(const QTextBlockFormat &format)
+void PagedEditor::formatParagraph(const QTextBlockFormat &change)
 {
+    auto format = change;
+    if (format.hasProperty(QTextFormat::BlockTopMargin)) {
+        format.setProperty(DocumentBlock::BeforeSpacingLines, 0);
+        format.setProperty(DocumentBlock::BeforeAutoSpacing, false);
+    }
+    if (format.hasProperty(QTextFormat::BlockBottomMargin)) {
+        format.setProperty(DocumentBlock::AfterSpacingLines, 0);
+        format.setProperty(DocumentBlock::AfterAutoSpacing, false);
+    }
     finishComposition();
     if (m_shapeTextEdit) {
         m_shapeTextEdit->cursor().mergeBlockFormat(format);
@@ -1008,47 +1022,50 @@ void PagedEditor::mousePressEvent(QMouseEvent *event)
 {
     if (event->button() != Qt::LeftButton)
         return QAbstractScrollArea::mousePressEvent(event);
-    finishComposition();
-    setFocus(Qt::MouseFocusReason);
-    if (startShapeDrag(event->position()) || activateReferenceAt(event->position(), event->modifiers())) {
-        event->accept();
-        return;
+    event->accept();
+    const auto point = event->position();
+    const bool onPaper = isOnPaper(point);
+    if (onPaper) {
+        finishComposition();
+        setFocus(Qt::MouseFocusReason);
+        if (startShapeDrag(point) || activateReferenceAt(point, event->modifiers()))
+            return;
+        if (m_formatPainterActive) {
+            m_selecting = true;
+            m_selection.clearFlow();
+            m_cursor.setPosition(positionAt(point));
+            cursorChanged(false);
+            return;
+        }
     }
-    m_selecting = true;
-    if (m_formatPainterActive) {
-        m_selection.clearFlow();
-        m_cursor.setPosition(positionAt(event->position()));
-        cursorChanged(false);
-        event->accept();
-        return;
-    }
-    if (beginPictureControlDrag(event->position())) {
+    // Picture handles can extend beyond the painted paper.
+    if (!m_shapeDraw && !m_formatPainterActive && beginPictureControlDrag(point)) {
         endShapeTextEditing();
         m_selecting = false;
-        updatePointerCursor(event->position());
-        event->accept();
+        updatePointerCursor(point);
         return;
     }
-    if (placeShapeTextCursor(event->position(), event->modifiers().testFlag(Qt::ShiftModifier))) {
+    if (!onPaper)
+        return;
+
+    m_selecting = true;
+    if (placeShapeTextCursor(point, event->modifiers().testFlag(Qt::ShiftModifier))) {
         m_shapeTextEdit->selecting = true;
         m_selecting = false;
-        event->accept();
         return;
     }
     endShapeTextEditing();
-    const int picture = pictureAt(event->position());
-    if (picture < 0 && beginTableResize(event->position())) {
+    const int picture = pictureAt(point);
+    if (picture < 0 && beginTableResize(point)) {
         m_selecting = false;
-        updatePointerCursor(event->position());
-        event->accept();
+        updatePointerCursor(point);
         return;
     }
     if (event->modifiers().testFlag(Qt::ShiftModifier)) {
-        selectTextAt(event->position(), true);
-        event->accept();
+        selectTextAt(point, true);
         return;
     }
-    if (const int tablePosition = tableHandleAt(event->position()); tablePosition >= 0) {
+    if (const int tablePosition = tableHandleAt(point); tablePosition >= 0) {
         QTextCursor tableCursor(&m_document);
         tableCursor.setPosition(tablePosition);
         if (const auto *table = tableCursor.currentTable()) {
@@ -1056,20 +1073,18 @@ void PagedEditor::mousePressEvent(QMouseEvent *event)
             m_selecting = false;
             cursorChanged(false);
             emit tableLayoutRequested();
-            event->accept();
             return;
         }
     }
     if (picture >= 0) {
         selectPicture(picture);
         m_selecting = false;
-        beginPictureMove(event->position());
+        beginPictureMove(point);
         cursorChanged(false);
-        updatePointerCursor(event->position());
+        updatePointerCursor(point);
     } else {
-        selectTextAt(event->position(), false);
+        selectTextAt(point, false);
     }
-    event->accept();
 }
 
 void PagedEditor::mouseMoveEvent(QMouseEvent *event)
@@ -1135,6 +1150,10 @@ void PagedEditor::mouseDoubleClickEvent(QMouseEvent *event)
 {
     if (event->button() != Qt::LeftButton)
         return;
+    if (!isOnPaper(event->position())) {
+        event->accept();
+        return;
+    }
     if (m_shapeDraw || tableHandleAt(event->position()) >= 0)
         return;
     finishComposition();
@@ -1179,7 +1198,7 @@ void PagedEditor::selectForContextMenu(QPointF point)
 void PagedEditor::focusInEvent(QFocusEvent *event)
 {
     QAbstractScrollArea::focusInEvent(event);
-    cursorChanged();
+    cursorChanged(event->reason() != Qt::MouseFocusReason);
 }
 
 void PagedEditor::focusOutEvent(QFocusEvent *event)

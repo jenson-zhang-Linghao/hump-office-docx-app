@@ -11,6 +11,7 @@
 #include "editor/qt/DocumentAdapter.h"
 #include "layout/drawing/PictureGeometry.h"
 #include "layout/drawing/ShapeGeometry.h"
+#include "layout/text/WordFont.h"
 #include "ui/ribbon/FontFamilyNames.h"
 #include "ui/ribbon/TableGrid.h"
 #include "model/style/GalleryStyles.h"
@@ -33,6 +34,8 @@
 #include <QDomDocument>
 #include <QFile>
 #include <QFileDialog>
+#include <QFontDatabase>
+#include <QFontMetricsF>
 #include <QInputMethodEvent>
 #include <QInputDialog>
 #include <QLineF>
@@ -133,6 +136,10 @@ private slots:
     void tracksAndResolvesTextRevisions();
     void tracksTextInTablesAndShapes();
     void insertsTabInBodyWithOtherFocusableWidgets();
+    void editsRunsWithDiscretionaryHyphens();
+    void readsAndReopensStrictMeasures();
+    void readsThemeTabAndCompatibilityProperties();
+    void appliesLineUnitMarginsAndCellEndMark();
     void homeRibbonFormattingAndRoundTrip();
     void homeSortAndTableBorders();
     void opensHomeListGalleries();
@@ -140,12 +147,16 @@ private slots:
     void importsLegacyWordAndSavesDocx();
     void editsLegacyTextNearSectionAndPageBreaks();
     void editsUnevenLegacyTableRows();
+    void importsCenteredLegacyTableBorders();
     void importsLegacyInlinePicture();
     void editsLegacyMetafilePlaceholder();
     void editsBandTextBesidePicture();
     void rejectsInvalidLegacyWord();
     void editsParagraphSettingsAndReopens();
     void laysOutWordParagraphDefaults();
+    void laysOutImportedPunctuationSpacing();
+    void calibratesMissingEastAsianFontAdvance();
+    void fitsJustifiedLineUsingPunctuationWhitespace();
     void keepsWordDefaultSpacingAcrossScripts_data();
     void keepsWordDefaultSpacingAcrossScripts();
     void keepsEmptyParagraphFontSize();
@@ -199,10 +210,13 @@ private slots:
     void editsMergedTableOnLandscapePage();
     void editsVerticallyMergedTableOnContinuationPage();
     void insertsAfterTrailingPreviewTable();
+    void laysOutCenteredFixedTableAcrossPages();
+    void inheritsRowCellMargins();
     void paintsWideTableInsideSectionMargins_data();
     void paintsWideTableInsideSectionMargins();
     void paginatePastedText();
     void scrollsWithWheelAndTrackpad();
+    void keepsViewAndSelectionWhenClickingOutsidePaper();
     void statusBarFollowsViewport();
     void navigatesDocumentAndFitsView();
     void dragsRulerAndTogglesViewGrid();
@@ -216,6 +230,227 @@ private slots:
     void wordPageMarginsZoomAndGuides();
     void webSamples();
 };
+
+void WordRegressionTests::editsRunsWithDiscretionaryHyphens()
+{
+    QTemporaryDir folder;
+    QVERIFY(folder.isValid());
+    QString error;
+    const auto path = folder.filePath(u"hyphen.docx"_s);
+    DocxFile initial;
+    PagedEditor editor;
+    editor.load(initial);
+    QVERIFY2(initial.save(path, editor.document(), error), qPrintable(error));
+    ZipPackage package;
+    QVERIFY2(readZip(path, package, error), qPrintable(error));
+    package[u"word/document.xml"_s] = R"(<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+        <w:body><w:p><w:r><w:t>re</w:t><w:softHyphen/><w:t>flow</w:t><w:noBreakHyphen/><w:t>test</w:t><w:cr/><w:t>Z</w:t></w:r></w:p></w:body>
+    </w:document>)";
+    QVERIFY2(writeZip(path, package, error), qPrintable(error));
+    DocxFile file;
+    QVERIFY2(file.open(path, error), qPrintable(error));
+    editor.load(file);
+    QCOMPARE(editor.document().begin().text(), u"re\u00adflow\u2011test\u2028Z"_s);
+    QTest::keyClicks(&editor, "X");
+    QVERIFY2(file.save(path, editor.document(), error), qPrintable(error));
+    QVERIFY2(readZip(path, package, error), qPrintable(error));
+    const auto xml = package.value(u"word/document.xml"_s);
+    QVERIFY(xml.contains("<w:softHyphen"));
+    QVERIFY(xml.contains("<w:noBreakHyphen"));
+    QVERIFY2(file.open(path, error), qPrintable(error));
+    editor.load(file);
+    QCOMPARE(editor.document().begin().text(), u"Xre\u00adflow\u2011test\u2028Z"_s);
+}
+
+void WordRegressionTests::readsAndReopensStrictMeasures()
+{
+    QTemporaryDir folder;
+    QVERIFY(folder.isValid());
+    QString error;
+    const auto path = folder.filePath(u"strict.docx"_s);
+    DocxFile file;
+    PagedEditor editor;
+    editor.load(file);
+    QVERIFY2(file.save(path, editor.document(), error), qPrintable(error));
+    ZipPackage parts;
+    QVERIFY2(readZip(path, parts, error), qPrintable(error));
+    parts[u"_rels/.rels"_s] = R"(<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>)";
+    parts[u"word/_rels/document.xml.rels"_s] = R"(<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>)";
+    parts[u"word/document.xml"_s] = R"(<s:document xmlns:s="http://purl.oclc.org/ooxml/wordprocessingml/main"><s:body>
+<s:p><s:pPr><s:spacing s:before="3pt" s:line="12.5pt" s:lineRule="exact"/><s:ind s:start="0.5in"/></s:pPr>
+<s:r><s:rPr><s:sz s:val="12pt"/><s:spacing s:val="1.5pt"/></s:rPr><s:t>Strict</s:t></s:r></s:p>
+<s:tbl><s:tblPr><s:tblW s:type="pct" s:w="50%"/></s:tblPr><s:tblGrid><s:gridCol s:w="2.54cm"/></s:tblGrid>
+<s:tr><s:trPr><s:trHeight s:hRule="exact" s:val="12.5pt"/></s:trPr>
+<s:tc><s:tcPr><s:tcMar><s:start s:type="dxa" s:w="0.1in"/></s:tcMar></s:tcPr><s:p/></s:tc>
+</s:tr></s:tbl><s:sectPr><s:pgSz s:w="8.5in" s:h="11in"/>
+<s:pgMar s:top="-0.25in" s:left="1in" s:bottom="1in" s:right="1in" s:header="0.5in" s:footer="0.5in" s:gutter="0"/>
+</s:sectPr></s:body></s:document>)";
+    QVERIFY2(writeZip(path, parts, error), qPrintable(error));
+    for (int pass = 0; pass < 2; ++pass) {
+        QVERIFY2(file.open(path, error), qPrintable(error));
+        editor.load(file);
+        const auto paragraph = editor.document().firstBlock();
+        QCOMPARE(paragraph.text(), pass == 0 ? u"Strict"_s : u"XStrict"_s);
+        QCOMPARE(paragraph.blockFormat().leftMargin(), 48.0);
+        QCOMPARE(paragraph.blockFormat().topMargin(), 4.0);
+        QCOMPARE(paragraph.blockFormat().lineHeight(), 250.0 / 15.0);
+        const auto text = paragraph.begin().fragment().charFormat();
+        QCOMPARE(text.fontPointSize(), 12.0);
+        QCOMPARE(text.fontLetterSpacing(), 2.0);
+        QCOMPARE(text.fontLetterSpacingType(), QFont::AbsoluteSpacing);
+        QCOMPARE(file.sections().first().paper, QSizeF(816, 1056));
+        QCOMPARE(file.sections().first().margins.top(), -24.0);
+        const auto *table = qobject_cast<QTextTable *>(editor.document().rootFrame()->childFrames().value(0));
+        QVERIFY(table);
+        QCOMPARE(table->format().width(), QTextLength(QTextLength::PercentageLength, 50));
+        QCOMPARE(table->cellAt(0, 0).format().toTableCellFormat().leftPadding(), 9.6);
+        if (pass == 0) {
+            QTest::keyClicks(&editor, "X");
+            QVERIFY2(file.save(path, editor.document(), error), qPrintable(error));
+        }
+    }
+}
+
+void WordRegressionTests::readsThemeTabAndCompatibilityProperties()
+{
+    QTemporaryDir folder;
+    QVERIFY(folder.isValid());
+    QString error;
+    const auto path = folder.filePath(u"theme-and-compat.docx"_s);
+    DocxFile file;
+    PagedEditor editor;
+    editor.load(file);
+    QVERIFY2(file.save(path, editor.document(), error), qPrintable(error));
+    ZipPackage parts;
+    QVERIFY2(readZip(path, parts, error), qPrintable(error));
+    parts[u"word/_rels/document.xml.rels"_s] = R"(<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="s" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="../config/settings.xml"/>
+<Relationship Id="t" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="../config/theme.xml"/>
+</Relationships>)";
+    parts[u"config/settings.xml"_s] = R"(<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:defaultTabStop w:val="960"/><w:themeFontLang w:val="en-US" w:eastAsia="zh-TW"/><w:decimalSymbol w:val=","/>
+</w:settings>)";
+    parts[u"config/theme.xml"_s] = R"(<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:themeElements><a:fontScheme>
+<a:majorFont><a:latin typeface="Theme Latin"/></a:majorFont>
+<a:minorFont><a:latin typeface="Minor Latin"/><a:ea typeface=""/><a:font script="Hant" typeface="Theme Hant"/></a:minorFont>
+</a:fontScheme></a:themeElements></a:theme>)";
+    parts[u"word/document.xml"_s] = R"(<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+ xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:ext="urn:test:extension"
+ mc:Ignorable="ext" mc:ProcessContent="ext:wrap"><w:body>
+<w:p><w:pPr><w:tabs><w:tab w:val="decimal" w:pos="1500"/></w:tabs></w:pPr>
+<w:r><w:rPr><w:rFonts w:ascii="Literal" w:asciiTheme="majorHAnsi" w:eastAsiaTheme="minorEastAsia"/></w:rPr>
+<w:tab/><w:t>12,5</w:t></w:r></w:p>
+<w:p><mc:AlternateContent><mc:Choice Requires="w ext"><w:r><w:t>wrong</w:t></w:r></mc:Choice>
+<mc:Fallback><ext:skip><w:r><w:t>discard</w:t></w:r></ext:skip>
+<ext:wrap><w:r><w:t>fallback</w:t></w:r></ext:wrap></mc:Fallback></mc:AlternateContent></w:p>
+</w:body></w:document>)";
+    QVERIFY2(writeZip(path, parts, error), qPrintable(error));
+    QVERIFY2(file.open(path, error), qPrintable(error));
+    editor.load(file);
+    const auto paragraph = editor.document().firstBlock();
+    const auto style = paragraph.begin().fragment().charFormat();
+    QCOMPARE(style.stringProperty(DocumentBlock::LatinFont), u"Theme Latin"_s);
+    QCOMPARE(style.stringProperty(DocumentBlock::EastAsianFont), u"Theme Hant"_s);
+    QCOMPARE(editor.document().defaultTextOption().tabStopDistance(), 64.0);
+    const auto tab = paragraph.blockFormat().tabPositions().first();
+    QCOMPARE(tab.type, QTextOption::DelimiterTab);
+    QCOMPARE(tab.delimiter, QChar(u','));
+    const auto preview = paragraph.next();
+    QVERIFY(DocumentBlock::isProtected(preview));
+    QVERIFY(preview.text().endsWith(u"fallback"));
+    QVERIFY(!preview.text().contains(u"wrong") && !preview.text().contains(u"discard"));
+    QTest::keyClicks(&editor, "X");
+    QVERIFY2(file.save(path, editor.document(), error), qPrintable(error));
+    QVERIFY2(readZip(path, parts, error), qPrintable(error));
+    QVERIFY(parts.value(u"word/document.xml"_s).contains("<ext:wrap>"));
+    QVERIFY(parts.value(u"config/theme.xml"_s).contains("Theme Hant"));
+}
+
+void WordRegressionTests::appliesLineUnitMarginsAndCellEndMark()
+{
+    QTemporaryDir folder;
+    QVERIFY(folder.isValid());
+    QString error;
+    const auto path = folder.filePath(u"line-unit-table.docx"_s);
+    DocxFile file;
+    PagedEditor editor;
+    editor.load(file);
+    QVERIFY2(file.save(path, editor.document(), error), qPrintable(error));
+    ZipPackage parts;
+    QVERIFY2(readZip(path, parts, error), qPrintable(error));
+    parts[u"word/_rels/document.xml.rels"_s] = R"(<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="s" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+<Relationship Id="x" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings.xml"/>
+</Relationships>)";
+    parts[u"word/settings.xml"_s] = R"(<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:compat><w:doNotUseHTMLParagraphAutoSpacing/></w:compat></w:settings>)";
+    parts[u"word/styles.xml"_s] = R"(<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:style w:type="table" w:styleId="Base"><w:tblPr>
+<w:tblBorders><w:top w:val="single" w:sz="12" w:color="113355"/></w:tblBorders>
+<w:tblCellMar><w:left w:w="120" w:type="dxa"/></w:tblCellMar>
+</w:tblPr></w:style><w:style w:type="table" w:styleId="Derived"><w:basedOn w:val="Base"/></w:style>
+</w:styles>)";
+    parts[u"word/document.xml"_s] = R"(<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+<w:p><w:r><w:t>anchor</w:t></w:r></w:p>
+<w:p><w:pPr><w:spacing w:before="15" w:beforeLines="100" w:after="15" w:afterAutospacing="1" w:line="300" w:lineRule="exact"/></w:pPr><w:r><w:t>before</w:t></w:r></w:p>
+<w:p><w:r><w:t>measure automatic space</w:t></w:r></w:p>
+<w:tbl><w:tblPr><w:tblStyle w:val="Derived"/><w:tblCellMar><w:right w:w="60" w:type="dxa"/></w:tblCellMar></w:tblPr>
+<w:tblGrid><w:gridCol w:w="1800"/></w:tblGrid>
+<w:tr><w:tc><w:tcPr><w:hideMark/></w:tcPr><w:p><w:pPr><w:spacing w:line="1500" w:lineRule="exact"/></w:pPr></w:p></w:tc></w:tr>
+<w:tr><w:tc><w:p><w:pPr><w:spacing w:line="1500" w:lineRule="exact"/></w:pPr></w:p></w:tc></w:tr>
+</w:tbl><w:p><w:r><w:t>after</w:t></w:r></w:p>
+<w:sectPr><w:docGrid w:type="lines" w:linePitch="300"/></w:sectPr>
+</w:body></w:document>)";
+    QVERIFY2(writeZip(path, parts, error), qPrintable(error));
+    QVERIFY2(file.open(path, error), qPrintable(error));
+    editor.load(file);
+    const auto &body = editor.document();
+    const auto *table = qobject_cast<QTextTable *>(body.rootFrame()->childFrames().value(0));
+    QVERIFY(table);
+    QCOMPARE(file.sections().first().lineGridPitch, 20.0);
+    const auto cell = table->cellAt(0, 0).format().toTableCellFormat();
+    QCOMPARE(cell.leftPadding(), 8.0);
+    QCOMPARE(cell.rightPadding(), 4.0);
+    QCOMPARE(cell.topBorder(), 2.0);
+    QCOMPARE(cell.topBorderBrush().color(), QColor(u"#113355"_s));
+    const auto lineTop = [&] {
+        return editor.layoutForPrinting().linesForParagraph(body.firstBlock().next().position()).first().box.top();
+    };
+    const qreal importedTop = lineTop();
+    QTextBlockFormat absolute;
+    absolute.setTopMargin(1);
+    editor.jumpToText(body.firstBlock().next().position());
+    editor.formatParagraph(absolute);
+    const auto marginDelta = importedTop - lineTop();
+    QVERIFY2(qAbs(marginDelta - 19) < 0.1, qPrintable(QString::number(marginDelta)));
+    QVERIFY(body.firstBlock().next().blockFormat().boolProperty(DocumentBlock::FixedAutoSpacing));
+    QVERIFY(body.firstBlock().next().blockFormat().boolProperty(DocumentBlock::AfterAutoSpacing));
+    const auto trailingTop = [&] {
+        return editor.layoutForPrinting().linesForParagraph(body.firstBlock().next().next().position()).first().box.top();
+    };
+    const auto withAutoSpacing = trailingTop();
+    QTextBlockFormat after;
+    after.setBottomMargin(1);
+    editor.formatParagraph(after);
+    const qreal afterDelta = withAutoSpacing - trailingTop();
+    QVERIFY2(qAbs(afterDelta - (10 * 96.0 / 72 - 1)) < 0.2, qPrintable(QString::number(afterDelta)));
+    const auto lines = editor.layoutForPrinting().linesForParagraph(body.lastBlock().position());
+    QVERIFY(!lines.isEmpty());
+    const auto distance = lines.first().box.top() - trailingTop();
+    QVERIFY2(distance < 185, qPrintable(QString::number(distance)));
+    QVERIFY2(file.save(path, editor.document(), error), qPrintable(error));
+    QVERIFY2(readZip(path, parts, error), qPrintable(error));
+    const auto xml = parts.value(u"word/document.xml"_s);
+    QVERIFY(xml.contains("w:beforeLines=\"0\""));
+    QVERIFY(xml.contains("<w:hideMark"));
+    QVERIFY(xml.contains("w:afterAutospacing=\"0\""));
+    QVERIFY(parts.value(u"word/settings.xml"_s).contains("doNotUseHTMLParagraphAutoSpacing"));
+    QVERIFY2(file.open(path, error), qPrintable(error));
+    editor.load(file);
+    QCOMPARE(editor.document().firstBlock().next().blockFormat().intProperty(DocumentBlock::BeforeSpacingLines), 0);
+}
 
 void WordRegressionTests::insertsTabInBodyWithOtherFocusableWidgets()
 {
@@ -719,6 +954,71 @@ void WordRegressionTests::editsUnevenLegacyTableRows()
     editor.load(reopened);
     QVERIFY(editor.findText(u"editable"_s));
     QVERIFY(editor.canEdit());
+}
+
+void WordRegressionTests::importsCenteredLegacyTableBorders()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const auto path = directory.filePath(u"legacy-table.docx"_s);
+    QString error;
+    DocxFile blank;
+    QTextDocument empty;
+    blank.populate(empty);
+    QVERIFY2(blank.save(path, empty, error), qPrintable(error));
+    ZipPackage package;
+    QVERIFY2(readZip(path, package, error), qPrintable(error));
+
+    auto xml = LegacyDoc::wordPart(u"document", true);
+    auto body = LegacyDoc::wordElement(xml.documentElement(), u"body");
+    LegacyDoc::DocTable table(body);
+    // Two columns measuring 4000 and 5500 twips with no first-row TC80 border overrides.
+    const QByteArray definition = QByteArray::fromHex("020000a00f1c25") + QByteArray(40, 0);
+    auto secondDefinition = definition;
+    // An explicit nil outer-left border in the second row's first TC80.
+    secondDefinition.replace(15, 4, QByteArray::fromHex("ffffffff"));
+    const auto left = QByteArray::fromHex("0000");
+    const auto center = QByteArray::fromHex("0100");
+    const auto autoWidth = QByteArray::fromHex("010000");
+    const auto tableBorders = QByteArray::fromHex("000000ff06010000").repeated(6);
+    const auto margins = QByteArray::fromHex("00010a031c00");
+    const auto rowMargins = QByteArray::fromHex("00010a036c00");
+    // Explicitly remove the right border of the second cell.
+    const auto noRight = QByteArray::fromHex("01020800000000ffffffff");
+    table.endRow({{0xd608, definition}, {0x5400, left}, {0x548a, center}, {0xf614, autoWidth},
+                  {0xd613, tableBorders}, {0xd634, margins}});
+    table.endRow({{0xd608, secondDefinition}, {0xd62f, noRight}, {0xd634, rowMargins}});
+    table.finish();
+    LegacyDoc::wordElement(body, u"sectPr");
+    const auto imported = body.firstChildElement(u"w:tbl"_s).firstChildElement(u"w:tblPr"_s);
+    QCOMPARE(imported.firstChildElement(u"w:tblW"_s).attribute(u"w:type"_s), u"auto"_s);
+    package.insert(u"word/document.xml"_s, xml.toByteArray(-1));
+    QVERIFY2(writeZip(path, package, error), qPrintable(error));
+
+    DocxFile file;
+    QVERIFY2(file.open(path, error), qPrintable(error));
+    PagedEditor editor;
+    editor.load(file);
+    auto *frame = qobject_cast<QTextTable *>(editor.document().rootFrame()->childFrames().value(0));
+    QVERIFY(frame);
+    QCOMPARE(frame->format().alignment(), Qt::AlignHCenter);
+    const auto width = frame->format().width();
+    QCOMPARE(width.type(), QTextLength::FixedLength);
+    QVERIFY(qAbs(width.rawValue() - 9500.0 / 15) < 0.01);
+    const auto widths = frame->format().columnWidthConstraints();
+    QCOMPARE(widths.size(), 2);
+    QCOMPARE(widths.first().type(), QTextLength::PercentageLength);
+    QVERIFY(qAbs(widths.first().rawValue() - 100.0 * 4000 / 9500) < 0.01);
+    const auto first = frame->cellAt(0, 0).format().toTableCellFormat();
+    QCOMPARE(first.leftBorderStyle(), QTextFrameFormat::BorderStyle_Solid);
+    QCOMPARE(first.rightBorderStyle(), QTextFrameFormat::BorderStyle_Solid);
+    QVERIFY(qAbs(first.leftPadding() - 28.0 / 15) < 0.01);
+    const auto lastLeft = frame->cellAt(1, 0).format().toTableCellFormat();
+    const auto lastRight = frame->cellAt(1, 1).format().toTableCellFormat();
+    QCOMPARE(lastLeft.leftBorderStyle(), QTextFrameFormat::BorderStyle_None);
+    QCOMPARE(lastRight.rightBorderStyle(), QTextFrameFormat::BorderStyle_None);
+    QCOMPARE(lastRight.bottomBorderStyle(), QTextFrameFormat::BorderStyle_Solid);
+    QVERIFY(qAbs(lastLeft.leftPadding() - 108.0 / 15) < 0.01);
 }
 
 void WordRegressionTests::rejectsInvalidLegacyWord()
@@ -4320,6 +4620,253 @@ void WordRegressionTests::insertsAfterTrailingPreviewTable()
     QCOMPARE(reopened.tables().first().rows.first().cells.first().columnSpan, 2);
 }
 
+void WordRegressionTests::laysOutCenteredFixedTableAcrossPages()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const auto path = directory.filePath(u"centered-table.docx"_s);
+    DocxFile blank;
+    QTextDocument blankDocument;
+    blank.populate(blankDocument);
+    QString error;
+    QVERIFY2(blank.save(path, blankDocument, error), qPrintable(error));
+
+    ZipPackage parts;
+    QVERIFY2(readZip(path, parts, error), qPrintable(error));
+    const QByteArray lines = QByteArray("<w:br/><w:t>Continuation text</w:t>").repeated(10);
+    parts[u"word/document.xml"_s] = R"(<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:body><w:tbl>
+        <w:tblPr><w:tblW w:w="0" w:type="auto"/><w:jc w:val="center"/><w:tblLayout w:type="fixed"/></w:tblPr>
+        <w:tblGrid><w:gridCol w:w="1800"/><w:gridCol w:w="4800"/></w:tblGrid>
+        <w:tr><w:trPr><w:cantSplit/><w:trHeight w:val="800" w:hRule="exact"/></w:trPr>
+          <w:tc><w:p><w:r><w:t>Title in the margin</w:t></w:r></w:p></w:tc>
+          <w:tc><w:p><w:r><w:t>Details</w:t></w:r></w:p></w:tc>
+        </w:tr>
+        <w:tr>
+          <w:tc><w:tcPr><w:vAlign w:val="center"/></w:tcPr><w:p><w:r><w:t>Summary</w:t></w:r></w:p></w:tc>
+          <w:tc><w:p><w:pPr><w:spacing w:line="560" w:lineRule="exact"/></w:pPr><w:r><w:t>Continuation text</w:t>)"
+        + lines + R"(</w:r></w:p></w:tc></w:tr>
+        <w:tr>
+          <w:tc><w:p><w:pPr><w:spacing w:line="1120" w:lineRule="exact"/></w:pPr>
+            <w:r><w:t>Next row</w:t></w:r></w:p></w:tc>
+          <w:tc><w:p><w:pPr><w:spacing w:line="1120" w:lineRule="exact"/></w:pPr>
+            <w:r><w:t>After the page break</w:t></w:r></w:p></w:tc>
+        </w:tr>
+      </w:tbl><w:sectPr><w:pgSz w:w="9000" w:h="5400"/>
+        <w:pgMar w:top="600" w:bottom="705" w:left="1800" w:right="1800" w:footer="480"/>
+      </w:sectPr></w:body></w:document>)";
+    QVERIFY2(writeZip(path, parts, error), qPrintable(error));
+
+    DocxFile file;
+    QVERIFY2(file.open(path, error), qPrintable(error));
+    PagedEditor editor;
+    editor.resize(850, 550);
+    editor.load(file);
+    editor.show();
+    auto *table = qobject_cast<QTextTable *>(editor.document().rootFrame()->childFrames().value(0));
+    QVERIFY(table);
+    QVERIFY(file.tables().isEmpty());
+    const auto &layout = editor.layoutForPrinting();
+    const auto &page = layout.pages().first();
+    QCOMPARE(page.body, QRectF(120, 40, 360, 273));
+    QVERIFY(layout.pages().size() > 1);
+    QVERIFY(page.splitTableBottom > 200);
+    QVERIFY(page.splitTableBottom + 5 < page.body.bottom());
+    const auto label = table->cellAt(1, 0);
+    const auto caret = layout.locateCursor(label.firstPosition());
+    QCOMPARE(caret.page, 0);
+    QVERIFY(caret.rect.top() > 150 && caret.rect.top() < 210);
+    QCOMPARE(layout.positionAt(0, caret.rect.center(), -1), label.firstPosition());
+
+    QImage image(page.paper.toSize(), QImage::Format_ARGB32_Premultiplied);
+    image.fill(Qt::white);
+    {
+        QPainter painter(&image);
+        layout.drawPage(painter, 0, QPalette());
+    }
+    const auto countDark = [](const QImage &painted, int y) {
+        int dark = 0;
+        for (int x = 0; x < painted.width(); ++x)
+            dark += painted.pixelColor(x, y).lightness() < 210;
+        return dark;
+    };
+    const int cut = qRound(page.splitTableBottom);
+    int width = 0;
+    for (int y = qCeil(page.body.top()); y < cut - 3; ++y)
+        width = qMax(width, countDark(image, y));
+    QVERIFY2(qAbs(width - 440) <= 3, qPrintable(QString::number(width)));
+    QVERIFY(qMax(countDark(image, cut - 1), countDark(image, cut - 2)) > 430);
+    QCOMPARE(countDark(image, cut + 3), 0);
+
+    // The second page finishes the split row, but the next row cannot fit.
+    // Its closing border must follow the finished row instead of the body margin.
+    const auto rowEnd = layout.locateCursor(table->cellAt(1, 1).lastPosition());
+    const auto nextRow = layout.locateCursor(table->cellAt(2, 1).firstPosition());
+    QCOMPARE(rowEnd.page, 1);
+    QCOMPARE(nextRow.page, 2);
+    const auto &continued = layout.pages().at(1);
+    const auto continuedCut = continued.splitTableBottom - continued.paper.height();
+    QVERIFY(continuedCut >= rowEnd.rect.bottom());
+    QVERIFY2(continuedCut + 8 < continued.body.bottom(), qPrintable(QString::number(continuedCut)));
+    QImage secondPage(image.size(), image.format());
+    secondPage.fill(Qt::white);
+    {
+        QPainter painter(&secondPage);
+        layout.drawPage(painter, 1, QPalette());
+    }
+    const int cutOnSecondPage = qRound(continuedCut);
+    QVERIFY(qMax(countDark(secondPage, cutOnSecondPage - 1), countDark(secondPage, cutOnSecondPage - 2)) > 430);
+    QCOMPARE(countDark(secondPage, cutOnSecondPage + 4), 0);
+
+    const auto title = table->cellAt(0, 0).firstCursorPosition();
+    const auto titleCaret = layout.locateCursor(title.position());
+    const auto titleLines = layout.linesForParagraph(title.position());
+    QVERIFY(!titleLines.isEmpty());
+    const QRect marginText(qFloor(titleCaret.rect.left()) - 2, qFloor(titleLines.first().box.top()),
+                           qFloor(page.body.left() - titleCaret.rect.left()) + 2,
+                           qCeil(titleLines.first().box.height()));
+    QVERIFY(marginText.width() > 20);
+    const QColor highlight(u"#c9dcfa"_s);
+    const auto darkInk = [&marginText](const QImage &pageImage) {
+        int pixels = 0;
+        for (int y = marginText.top(); y <= marginText.bottom(); ++y)
+            for (int x = marginText.left(); x <= marginText.right(); ++x)
+                pixels += pageImage.pixelColor(x, y).lightness() < 120;
+        return pixels;
+    };
+    const int originalInk = darkInk(image);
+    QVERIFY(originalInk > 25);
+    const auto renderSelection = [&](const QList<QTextCursor> &selections) {
+        QImage selected(image.size(), image.format());
+        selected.fill(Qt::white);
+        QPainter painter(&selected);
+        layout.drawPage(painter, 0, QPalette(), selections, highlight);
+        painter.end();
+        return selected;
+    };
+    auto textRange = title;
+    textRange.movePosition(QTextCursor::NextCharacter, QTextCursor::KeepAnchor, 3);
+    const auto textSelection = renderSelection({textRange});
+    QVERIFY(darkInk(textSelection) >= originalInk * 0.9);
+    const auto marginHasHighlight = [&marginText, &highlight](const QImage &painted) {
+        for (int y = marginText.top(); y <= marginText.bottom(); ++y)
+            for (int x = marginText.left(); x <= marginText.right(); ++x)
+                if (painted.pixelColor(x, y) == highlight)
+                    return true;
+        return false;
+    };
+    QVERIFY(marginHasHighlight(textSelection));
+    layout.showCellSelection({{table->firstPosition(), QRect(0, 0, table->columns(), table->rows())}}, highlight);
+    textRange.movePosition(QTextCursor::EndOfBlock, QTextCursor::KeepAnchor);
+    const auto cellSelection = renderSelection({textRange});
+    QVERIFY(darkInk(cellSelection) >= originalInk * 0.9);
+    QVERIFY(marginHasHighlight(cellSelection));
+    layout.showCellSelection({}, {});
+
+    const auto point = editor.viewPage(1).paper.topLeft() + caret.rect.center() * editor.viewScale();
+    QVERIFY(editor.viewport()->rect().contains(point.toPoint()));
+    QTest::mouseClick(editor.viewport(), Qt::LeftButton, Qt::NoModifier, point.toPoint());
+    QVERIFY(editor.isInTable());
+    QVERIFY(editor.canEdit());
+    QInputMethodEvent input;
+    input.setCommitString(u"已改"_s);
+    QApplication::sendEvent(&editor, &input);
+    QCOMPARE(label.firstCursorPosition().block().text(), u"已改Summary"_s);
+    editor.undo();
+    QCOMPARE(label.firstCursorPosition().block().text(), u"Summary"_s);
+    editor.redo();
+    QCOMPARE(label.firstCursorPosition().block().text(), u"已改Summary"_s);
+
+    const auto savedPath = directory.filePath(u"edited-table.docx"_s);
+    QVERIFY2(file.save(savedPath, editor.document(), error), qPrintable(error));
+    DocxFile reopened;
+    QVERIFY2(reopened.open(savedPath, error), qPrintable(error));
+    QVERIFY(reopened.tables().isEmpty());
+    QTextDocument saved;
+    reopened.populate(saved);
+    const auto *savedTable = qobject_cast<QTextTable *>(saved.rootFrame()->childFrames().value(0));
+    QVERIFY(savedTable);
+    QCOMPARE(savedTable->cellAt(1, 0).firstCursorPosition().block().text(), u"已改Summary"_s);
+    ZipPackage savedParts;
+    QVERIFY2(readZip(savedPath, savedParts, error), qPrintable(error));
+    QDomDocument xml;
+    QVERIFY(xml.setContent(savedParts.value(u"word/document.xml"_s)));
+    const auto row = xml.elementsByTagName(u"w:trPr"_s).item(0);
+    QVERIFY(!row.namedItem(u"w:cantSplit"_s).isNull());
+    QCOMPARE(row.namedItem(u"w:trHeight"_s).toElement().attribute(u"w:hRule"_s), u"exact"_s);
+}
+
+void WordRegressionTests::inheritsRowCellMargins()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const auto path = directory.filePath(u"row-margins.docx"_s);
+    DocxFile blank;
+    QTextDocument blankDocument;
+    blank.populate(blankDocument);
+    QString error;
+    QVERIFY2(blank.save(path, blankDocument, error), qPrintable(error));
+
+    ZipPackage parts;
+    QVERIFY2(readZip(path, parts, error), qPrintable(error));
+    parts[u"word/document.xml"_s] = R"(<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:body><w:tbl>
+        <w:tblPr><w:jc w:val="center"/><w:tblLayout w:type="fixed"/><w:tblCellMar>
+          <w:top w:w="30" w:type="dxa"/><w:left w:w="28" w:type="dxa"/><w:right w:w="90" w:type="dxa"/>
+        </w:tblCellMar></w:tblPr>
+        <w:tblGrid><w:gridCol w:w="1801"/><w:gridCol w:w="1853"/></w:tblGrid>
+        <w:tr><w:tc><w:p><w:r><w:t>Default</w:t></w:r></w:p></w:tc><w:tc><w:p/></w:tc></w:tr>
+        <w:tr><w:tblPrEx><w:tblCellMar>
+          <w:start w:w="108" w:type="dxa"/><w:bottom w:w="75" w:type="dxa"/>
+        </w:tblCellMar></w:tblPrEx><w:trPr><w:cantSplit/></w:trPr>
+          <w:tc><w:p><w:r><w:t>Row</w:t></w:r></w:p></w:tc>
+          <w:tc><w:tcPr><w:tcMar><w:top w:w="45" w:type="dxa"/><w:end w:type="nil"/></w:tcMar></w:tcPr>
+            <w:p><w:r><w:t>Cell</w:t></w:r></w:p></w:tc>
+        </w:tr>
+      </w:tbl><w:sectPr/></w:body></w:document>)";
+    QVERIFY2(writeZip(path, parts, error), qPrintable(error));
+
+    DocxFile file;
+    QVERIFY2(file.open(path, error), qPrintable(error));
+    PagedEditor editor;
+    editor.load(file);
+    const auto verify = [](QTextDocument &document) {
+        const auto *table = qobject_cast<QTextTable *>(document.rootFrame()->childFrames().value(0));
+        QVERIFY(table);
+        const auto margins = [table](int row, int column) {
+            const auto format = table->cellAt(row, column).format().toTableCellFormat();
+            return QMarginsF(format.leftPadding(), format.topPadding(), format.rightPadding(), format.bottomPadding());
+        };
+        QCOMPARE(margins(0, 0), QMarginsF(28.0 / 15, 2, 6, 0));
+        QCOMPARE(margins(1, 0), QMarginsF(7.2, 2, 6, 5));
+        QCOMPARE(margins(1, 1), QMarginsF(7.2, 3, 0, 5));
+    };
+    verify(editor.document());
+    auto *table = qobject_cast<QTextTable *>(editor.document().rootFrame()->childFrames().value(0));
+    QVERIFY(table);
+    const auto cell = table->cellAt(1, 1);
+    const auto &layout = editor.layoutForPrinting();
+    const auto widths = layout.tableColumnWidths(table->firstPosition());
+    QCOMPARE(widths.size(), 2);
+    QVERIFY(qAbs(widths.at(0) - 1801.0 / 15) < 0.03);
+    QVERIFY(qAbs(widths.at(1) - 1853.0 / 15) < 0.03);
+    const auto cursor = layout.locateCursor(cell.firstPosition());
+    QCOMPARE(layout.positionAt(cursor.page, cursor.rect.center(), -1), cell.firstPosition());
+
+    auto edit = cell.firstCursorPosition();
+    edit.insertText(u"Edited "_s);
+    const auto saved = directory.filePath(u"edited.docx"_s);
+    QVERIFY2(file.save(saved, editor.document(), error), qPrintable(error));
+    DocxFile reopened;
+    QVERIFY2(reopened.open(saved, error), qPrintable(error));
+    QTextDocument document;
+    reopened.populate(document);
+    verify(document);
+    QVERIFY(document.toPlainText().contains(u"Edited Cell"));
+    QVERIFY2(readZip(saved, parts, error), qPrintable(error));
+    QVERIFY(parts.value(u"word/document.xml"_s).contains("<w:tblPrEx"));
+}
+
 void WordRegressionTests::paintsWideTableInsideSectionMargins_data()
 {
     QTest::addColumn<int>("dotsPerMeter");
@@ -5917,6 +6464,189 @@ void WordRegressionTests::laysOutWordParagraphDefaults()
     QCOMPARE(body.firstBlock().next().blockFormat().lineHeight(), first.lineHeight());
 }
 
+void WordRegressionTests::calibratesMissingEastAsianFontAdvance()
+{
+    const auto families = QFontDatabase::families(QFontDatabase::SimplifiedChinese);
+    if (families.isEmpty())
+        QSKIP("No simplified Chinese fallback font is available");
+
+    QImage device(1, 1, QImage::Format_ARGB32);
+    device.setDotsPerMeterX(3780);
+    device.setDotsPerMeterY(3780);
+    QTextDocument projected;
+    QTextCursor cursor(&projected);
+    QTextCharFormat source;
+    source.setFontFamilies({families.first()});
+    source.setProperty(DocumentBlock::EastAsianFont, u"HumpWord regression missing font"_s);
+    source.setFontPointSize(14);
+    source.setFontLetterSpacingType(QFont::AbsoluteSpacing);
+    source.setFontLetterSpacing(0.4);
+    auto font = source.font().resolve(projected.defaultFont());
+    font.setLetterSpacing(QFont::AbsoluteSpacing, 0);
+    const qreal em = 14 * device.logicalDpiY() / 72.0;
+    const qreal advance = QFontMetricsF(font, &device).horizontalAdvance(u"田"_s);
+    if (qAbs(em - advance) > em / 8)
+        QSKIP("The available fallback has no full-width Han advance");
+
+    const auto text = u"田，VLLM田"_s;
+    WordFont::insertText(cursor, text, source, {CharacterSpacingControl::None, false}, &device);
+    QCOMPARE(projected.toPlainText(), text);
+    const auto at = [&cursor](int position) {
+        cursor.setPosition(position + 1);
+        return cursor.charFormat();
+    };
+    const qreal spacing = qAbs(em - advance) < 0.01 ? 0.4 : 0.4 + em - advance;
+    QVERIFY(qAbs(at(0).fontLetterSpacing() - spacing) < 0.01);
+    QCOMPARE(at(1), source);
+    QCOMPARE(at(2), source);
+    QVERIFY(qAbs(at(6).fontLetterSpacing() - spacing) < 0.01);
+    QCOMPARE(source.fontLetterSpacing(), 0.4);
+
+    QTextDocument legacy;
+    QTextCursor legacyCursor(&legacy);
+    WordFont::insertText(legacyCursor, text, source, {CharacterSpacingControl::None, true}, &device);
+    QCOMPARE(legacy.begin().begin().fragment().charFormat(), source);
+}
+
+void WordRegressionTests::fitsJustifiedLineUsingPunctuationWhitespace()
+{
+    QImage device(1, 1, QImage::Format_ARGB32);
+    device.setDotsPerMeterX(3780);
+    device.setDotsPerMeterY(3780);
+    QFont font;
+    font.setPointSizeF(14);
+    const auto fonts = QFontDatabase::families(QFontDatabase::SimplifiedChinese);
+    const qreal em = font.pointSizeF() * device.logicalDpiY() / 72.0;
+    bool found = false;
+    for (const auto &family : fonts) {
+        font.setFamily(family);
+        const QFontMetricsF metrics(font, &device);
+        const auto period = u"。"_s;
+        if (metrics.horizontalAdvance(period) > qMax(em * .75, metrics.tightBoundingRect(period).right() + em / 16) + 2) {
+            found = true;
+            break;
+        }
+    }
+    if (!found)
+        QSKIP("No full-width period with adjustable whitespace is available");
+
+    const auto prefix = u"文字排。版行"_s;
+    const auto text = prefix + u"末尾内容仍按原来的字体排版"_s;
+    QTextLayout measured(prefix, font, &device);
+    QTextOption option;
+    option.setUseDesignMetrics(true);
+    measured.setTextOption(option);
+    measured.beginLayout();
+    auto line = measured.createLine();
+    line.setLineWidth(1000);
+    measured.endLayout();
+    const qreal fullWidth = line.naturalTextWidth();
+    const auto lineEnd = [&](qreal width, bool compact) {
+        QTextDocument document;
+        document.setDocumentMargin(0);
+        document.setDefaultFont(font);
+        document.setUseDesignMetrics(true);
+        document.documentLayout()->setPaintDevice(&device);
+        document.setTextWidth(width);
+        QTextCursor cursor(&document);
+        QTextBlockFormat format;
+        format.setAlignment(Qt::AlignJustify);
+        cursor.setBlockFormat(format);
+        cursor.insertText(text);
+        if (compact)
+            WordFont::fitJustifiedPunctuation(cursor, width, device);
+        document.size();
+        return document.begin().layout()->lineAt(0).textLength();
+    };
+    QCOMPARE(lineEnd(fullWidth - 1.5, false), int(prefix.size()) - 1);
+    QCOMPARE(lineEnd(fullWidth - 1.5, true), int(prefix.size()));
+    QCOMPARE(lineEnd(fullWidth + 1, true), int(prefix.size()));
+}
+
+void WordRegressionTests::laysOutImportedPunctuationSpacing()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    QString error;
+    DocxFile imported;
+    const auto legacyPath = directory.filePath(u"spacing.doc"_s);
+    QFile legacy(legacyPath);
+    QVERIFY(legacy.open(QIODevice::WriteOnly));
+    const auto fixture = legacyDocFixture(false, false, {}, LegacyDocLayout::Plain, true);
+    QCOMPARE(legacy.write(fixture), fixture.size());
+    legacy.close();
+    QVERIFY2(imported.open(legacyPath, error), qPrintable(error));
+    QCOMPARE(imported.model().settings.characterSpacingControl, CharacterSpacingControl::Punctuation);
+
+    const auto path = directory.filePath(u"spacing.docx"_s);
+    QTextDocument body;
+    imported.populate(body);
+    const QString text = u"甲，乙。（VLLM）丙"_s;
+    QTextCursor edit(&body);
+    edit.select(QTextCursor::Document);
+    QTextCharFormat font;
+    font.setFontPointSize(14);
+    font.setFontFamilies({u"Arial"_s, u"宋体"_s});
+    font.setProperty(DocumentBlock::LatinFont, u"Arial"_s);
+    font.setProperty(DocumentBlock::EastAsianFont, u"宋体"_s);
+    font.setProperty(DocumentBlock::FontHint, u"eastAsia"_s);
+    edit.insertText(text, font);
+    QVERIFY2(imported.save(path, body, error), qPrintable(error));
+
+    ZipPackage parts;
+    QVERIFY2(readZip(path, parts, error), qPrintable(error));
+    QDomDocument settings;
+    QVERIFY(settings.setContent(parts.value(u"word/settings.xml"_s)));
+    QCOMPARE(settings.documentElement().firstChildElement(u"w:characterSpacingControl"_s).attribute(u"w:val"_s),
+             u"compressPunctuation"_s);
+    DocxFile file;
+    QVERIFY2(file.open(path, error), qPrintable(error));
+    QCOMPARE(file.model().settings.characterSpacingControl, CharacterSpacingControl::Punctuation);
+    file.populate(body);
+    QCOMPARE(body.toPlainText(), text);
+    const auto restored = body.find(u"VLLM"_s).charFormat();
+    QCOMPARE(restored.stringProperty(DocumentBlock::LatinFont), u"Arial"_s);
+    QCOMPARE(restored.stringProperty(DocumentBlock::EastAsianFont), u"宋体"_s);
+    QCOMPARE(restored.stringProperty(DocumentBlock::FontHint), u"eastAsia"_s);
+
+    QImage device(1, 1, QImage::Format_ARGB32);
+    device.setDotsPerMeterX(3780);
+    device.setDotsPerMeterY(3780);
+    DocumentLayout layout(body, device);
+    layout.setSections(file.sections());
+    const auto compressed = layout.linesForParagraph(0);
+    QCOMPARE(compressed.size(), 1);
+    const auto first = layout.locateCursor(2);
+    QCOMPARE(layout.positionAt(first.page, first.rect.center(), -1), 2);
+    const auto latinAdvance = [&layout] {
+        return layout.locateCursor(9).rect.x() - layout.locateCursor(5).rect.x();
+    };
+    const qreal compressedLatin = latinAdvance();
+    const auto markAdvance = [&layout](int offset) {
+        return layout.locateCursor(offset + 1).rect.x() - layout.locateCursor(offset).rect.x();
+    };
+    const qreal compressedComma = markAdvance(text.indexOf(u'，'));
+    const qreal compressedBracket = markAdvance(text.indexOf(u'）'));
+
+    auto preference = settings.documentElement().firstChildElement(u"w:characterSpacingControl"_s);
+    preference.setAttribute(u"w:val"_s, u"doNotCompress"_s);
+    parts.insert(u"word/settings.xml"_s, settings.toByteArray(-1));
+    const auto uncompressedPath = directory.filePath(u"spacing-off.docx"_s);
+    QVERIFY2(writeZip(uncompressedPath, parts, error), qPrintable(error));
+    QVERIFY2(file.open(uncompressedPath, error), qPrintable(error));
+    QCOMPARE(file.model().settings.characterSpacingControl, CharacterSpacingControl::None);
+    file.populate(body);
+    layout.setSections(file.sections());
+    const auto uncompressed = layout.linesForParagraph(0);
+    QCOMPARE(uncompressed.size(), 1);
+    QVERIFY(qAbs(compressedComma - markAdvance(text.indexOf(u'，'))) < 0.1);
+    QVERIFY(qAbs(compressedBracket - markAdvance(text.indexOf(u'）'))) < 0.1);
+    QVERIFY(compressed.first().textWidth <= uncompressed.first().textWidth + 0.1);
+    QVERIFY(qAbs(compressedLatin - latinAdvance()) < 0.1);
+    QCOMPARE(compressed.first().box.height(), uncompressed.first().box.height());
+    QCOMPARE(body.toPlainText(), text);
+}
+
 void WordRegressionTests::keepsWordDefaultSpacingAcrossScripts_data()
 {
     QTest::addColumn<qreal>("points");
@@ -6142,6 +6872,78 @@ void WordRegressionTests::scrollsWithWheelAndTrackpad()
     QCOMPARE(vertical->value(), 0);
     QCOMPARE(horizontal->value(), 0);
     QVERIFY(!editor.document().isModified());
+}
+
+void WordRegressionTests::keepsViewAndSelectionWhenClickingOutsidePaper()
+{
+    DocxFile file;
+    QWidget window;
+    QVBoxLayout layout(&window);
+    PagedEditor editor;
+    QLineEdit other;
+    layout.addWidget(&other);
+    layout.addWidget(&editor);
+    editor.load(file);
+    window.resize(1120, 500);
+    window.show();
+    editor.setFocus();
+    QTRY_VERIFY(editor.hasFocus());
+
+    QTest::keyClicks(&editor, "page one");
+    editor.insertPageBreak();
+    QTest::keyClicks(&editor, "page two");
+    editor.insertPageBreak();
+    QTest::keyClicks(&editor, "page three");
+    QCOMPARE(editor.pageCount(), 3);
+    editor.jumpToText(0, 4);
+
+    auto *viewport = editor.viewport();
+    auto *scroll = editor.verticalScrollBar();
+    scroll->setValue(scroll->value() + qRound(editor.viewPage(2).paper.top()) - 64);
+    const auto paper = editor.viewPage(2).paper;
+    const int y = qRound(editor.viewPage(2).body.top()) + 10;
+    const QPoint left(qFloor(paper.left()) - 8, y);
+    const QPoint right(qCeil(paper.right()) + 8, y);
+    QVERIFY(viewport->rect().contains(left));
+    QVERIFY(viewport->rect().contains(right));
+    const int before = scroll->value();
+
+    QTest::mouseClick(viewport, Qt::LeftButton, Qt::NoModifier, left);
+    QCOMPARE(scroll->value(), before);
+    QCOMPARE(editor.selectedText(), u"page"_s);
+    QTest::mouseDClick(viewport, Qt::LeftButton, Qt::NoModifier, right);
+    QTest::mouseClick(viewport, Qt::LeftButton, Qt::ShiftModifier, right);
+    QTimer::singleShot(0, &editor, [&editor] {
+        if (auto *menu = editor.findChild<QMenu *>())
+            menu->close();
+    });
+    QContextMenuEvent context(QContextMenuEvent::Mouse, right, viewport->mapToGlobal(right));
+    QApplication::sendEvent(viewport, &context);
+    QCOMPARE(scroll->value(), before);
+    QCOMPARE(editor.selectedText(), u"page"_s);
+    QCOMPARE(editor.currentPage(), 1);
+
+    other.setFocus();
+    QVERIFY(other.hasFocus());
+    editor.setFocus(Qt::MouseFocusReason);
+    QCOMPARE(scroll->value(), before);
+
+    scroll->setValue(scroll->value() + qRound(editor.viewPage(2).paper.bottom()) - 80);
+    const auto second = editor.viewPage(2).paper;
+    const auto third = editor.viewPage(3).paper;
+    const QPoint gap(qRound(second.center().x()), qRound((second.bottom() + third.top()) / 2));
+    QVERIFY(viewport->rect().contains(gap));
+    const int beforeGap = scroll->value();
+    QTest::mouseClick(viewport, Qt::LeftButton, Qt::NoModifier, gap);
+    QCOMPARE(scroll->value(), beforeGap);
+    QCOMPARE(editor.selectedText(), u"page"_s);
+
+    const auto body = editor.viewPage(3).body;
+    const QPoint inside(qCeil(body.left()) + 8, qCeil(body.top()) + 10);
+    QVERIFY(viewport->rect().contains(inside));
+    QTest::mouseClick(viewport, Qt::LeftButton, Qt::NoModifier, inside);
+    QCOMPARE(editor.currentPage(), 3);
+    QVERIFY(!editor.hasSelection());
 }
 
 void WordRegressionTests::navigatesDocumentAndFitsView()

@@ -1,9 +1,12 @@
 #pragma once
 
 #include "model/table/Table.h"
+#include "editor/qt/DocumentAdapter.h"
 
+#include <QTextDocument>
 #include <QTextTable>
 #include <QtMath>
+#include <algorithm>
 
 struct TableWidths
 {
@@ -18,6 +21,12 @@ struct TableWidths
         for (int i = column; i < column + span; ++i)
             width += columns.at(i).rawValue();
         return width;
+    }
+
+    static bool isCenteredFixed(const QTextTableFormat &format)
+    {
+        return format.alignment().testFlag(Qt::AlignHCenter) && format.hasProperty(TableAutoFitMode)
+            && !format.boolProperty(TableAutoFitMode);
     }
 
     static int columnsThatFit(qreal width)
@@ -35,7 +44,9 @@ struct TableWidths
             outerLeft = qMax(outerLeft, table.cellAt(row, 0).format().toTableCellFormat().leftBorder());
             outerRight = qMax(outerRight, table.cellAt(row, count - 1).format().toTableCellFormat().rightBorder());
         }
-        return fit(table.format(), count, width, outerLeft, outerRight);
+        const bool preserveFixedGrid = !table.document()->rootFrame()->frameFormat()
+            .boolProperty(DocumentAdapter::LegacyPunctuationMetrics);
+        return fit(table.format(), count, width, outerLeft, outerRight, preserveFixedGrid);
     }
 
     static TableWidths fit(const Table &table, qreal width)
@@ -54,7 +65,8 @@ struct TableWidths
     }
 
 private:
-    static TableWidths fit(const QTextTableFormat &format, int count, qreal width, qreal outerLeft, qreal outerRight)
+    static TableWidths fit(const QTextTableFormat &format, int count, qreal width,
+                           qreal outerLeft, qreal outerRight, bool preserveFixedGrid = true)
     {
         // Qt rounds frame margins and column borders to layout pixels.
         const qreal frameWidth = qMax(3, qFloor(width) - 1);
@@ -74,8 +86,17 @@ private:
             total += weight;
             weights.append(weight);
         }
-        int remaining = qMax(count, qFloor(content) - qCeil(outerLeft / 2) - qCeil(outerRight / 2));
         QList<QTextLength> columns;
+        const int outerBorders = qCeil(outerLeft / 2) + qCeil(outerRight / 2);
+        // Preserve the source grid when the centered fixed table and its borders fit.
+        if (preserveFixedGrid && !weights.isEmpty() && isCenteredFixed(format)
+            && format.width().type() == QTextLength::FixedLength
+            && requested + outerBorders <= available && content * std::ranges::min(weights) >= total) {
+            for (const auto weight : weights)
+                columns.append(QTextLength(QTextLength::FixedLength, content * weight / total));
+            return {left, right, content, std::move(columns)};
+        }
+        int remaining = qMax(count, qFloor(content) - outerBorders);
         for (int column = 0; column < count; ++column) {
             const int rest = count - column - 1;
             const int pixels = rest == 0 ? remaining

@@ -4,6 +4,8 @@
 #include "model/reference/References.h"
 #include "model/style/StyleSheet.h"
 
+enum class CharacterSpacingControl { None, Punctuation, PunctuationAndKana };
+
 struct DocumentSettings
 {
     qreal defaultTabStop = 48;
@@ -11,6 +13,8 @@ struct DocumentSettings
     int savedZoom = 0;
     bool trackingRevisions = false;
     CitationStyle citationStyle = CitationStyle::APA;
+    CharacterSpacingControl characterSpacingControl = CharacterSpacingControl::None;
+    bool useLegacyPunctuationMetrics = false;
 };
 
 struct Document

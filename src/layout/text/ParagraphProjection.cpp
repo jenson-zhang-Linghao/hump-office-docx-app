@@ -1,5 +1,6 @@
 #include "layout/DocumentLayout.h"
 #include "model/inline/InlineTypography.h"
+#include "model/document/Document.h"
 #include "model/review/Revision.h"
 #include "editor/qt/DocumentAdapter.h"
 #include "editor/qt/DocumentBlock.h"
@@ -18,7 +19,7 @@ constexpr qreal EastAsianLeading = 83.0 / 64.0;
 
 enum class CharacterKind { Other, EastAsian, EastAsianPunctuation, Letter, Number, Mark };
 
-CharacterKind characterKind(char32_t code)
+CharacterKind characterKind(char32_t code, bool eastAsianHint = false)
 {
     if (code < 128) {
         if (code >= '0' && code <= '9')
@@ -33,19 +34,20 @@ CharacterKind characterKind(char32_t code)
     const auto script = QChar::script(code);
     if (script == QChar::Script_Han || script == QChar::Script_Hiragana
         || script == QChar::Script_Katakana || script == QChar::Script_Hangul
-        || (code >= 0x3000 && code <= 0x303f) || (code >= 0xff01 && code <= 0xff60)) {
+        || (code >= 0x3000 && code <= 0x303f) || (code >= 0xff01 && code <= 0xff60)
+        || (eastAsianHint && code >= 0x2000 && code <= 0x206f)) {
         return QChar::isPunct(code) || QChar::isSpace(code) ? CharacterKind::EastAsianPunctuation
                                                            : CharacterKind::EastAsian;
     }
     return script == QChar::Script_Latin ? CharacterKind::Letter : CharacterKind::Other;
 }
 
-CharacterKind characterKind(QStringView text, int &offset)
+CharacterKind characterKind(QStringView text, int &offset, bool eastAsianHint = false)
 {
     char32_t code = text.at(offset++).unicode();
     if (QChar::isHighSurrogate(code) && offset < text.size() && text.at(offset).isLowSurrogate())
         code = QChar::surrogateToUcs4(code, text.at(offset++).unicode());
-    return characterKind(code);
+    return characterKind(code, eastAsianHint);
 }
 
 bool isEastAsian(CharacterKind kind)
@@ -80,6 +82,13 @@ bool isSameParagraphStyle(const QTextBlock &left, const QTextBlock &right)
         && !right.blockFormat().pageBreakPolicy().testFlag(QTextFormat::PageBreak_AlwaysBefore)
         && left.blockFormat().stringProperty(DocumentBlock::ParagraphStyle)
             == right.blockFormat().stringProperty(DocumentBlock::ParagraphStyle);
+}
+
+bool needsParagraphSpacing(const QTextBlockFormat &format)
+{
+    return format.intProperty(DocumentBlock::BeforeSpacingLines) || format.intProperty(DocumentBlock::AfterSpacingLines)
+        || (format.boolProperty(DocumentBlock::FixedAutoSpacing)
+            && (format.boolProperty(DocumentBlock::BeforeAutoSpacing) || format.boolProperty(DocumentBlock::AfterAutoSpacing)));
 }
 
 bool usesAutomaticLineHeight(const QTextBlockFormat &format)
@@ -170,6 +179,8 @@ bool DocumentLayout::needsSectionProjection(const QTextBlock &block) const
 {
     const bool protectedBlock = DocumentBlock::isProtected(block);
     const auto format = block.blockFormat();
+    if (needsParagraphSpacing(format))
+        return true;
     if (!protectedBlock && (format.boolProperty(DocumentBlock::ContextualSpacing)
                            || format.intProperty(DocumentBlock::FirstLineChars) != 0
                            || format.boolProperty(Reference::TabLeader)
@@ -177,6 +188,7 @@ bool DocumentLayout::needsSectionProjection(const QTextBlock &block) const
                                && (defaultWordLineHeight(block) > 0 || usesEastAsianLineHeight(block)))))
         return true;
     const MixedSpacing spacing(format);
+    const auto wordSpacing = WordFont::spacingControl(m_body);
     auto previous = CharacterKind::Other;
     for (auto piece = block.begin(); !piece.atEnd(); ++piece) {
         const auto fragment = piece.fragment();
@@ -194,11 +206,13 @@ bool DocumentLayout::needsSectionProjection(const QTextBlock &block) const
             return true;
         const auto eastAsianFont = font.stringProperty(DocumentBlock::EastAsianFont);
         const bool separateFonts = !eastAsianFont.isEmpty() && families.value(0) != eastAsianFont;
+        const bool adjustFallback = !wordSpacing.legacyMetrics && WordFont::needsEastAsianFallbackMetrics(font);
+        const bool eastAsianHint = font.stringProperty(DocumentBlock::FontHint) == u"eastAsia";
         for (int offset = 0; offset < text.size();) {
-            const auto kind = characterKind(text, offset);
+            const auto kind = characterKind(text, offset, eastAsianHint);
             if (kind == CharacterKind::Mark)
                 continue;
-            if ((separateFonts && isEastAsian(kind)) || spacing.between(previous, kind))
+            if (((separateFonts || adjustFallback) && isEastAsian(kind)) || spacing.between(previous, kind))
                 return true;
             previous = kind;
         }
@@ -244,6 +258,24 @@ QTextBlockFormat DocumentLayout::displayBlockFormat(const QTextBlock &block, qre
             format.setLineHeight(height * EastAsianLeading, QTextBlockFormat::ProportionalHeight);
         }
     }
+    if (needsParagraphSpacing(format)) {
+        const auto first = std::upper_bound(m_sectionStarts.cbegin(), m_sectionStarts.cend(), block.position(),
+            [](int position, const QTextBlock &start) { return position < start.position(); });
+        const auto index = qMax(qsizetype(0), first - m_sectionStarts.cbegin() - 1);
+        WordFont::applyParagraphSpacing(format, block.charFormat(), m_body.defaultFont(), &m_device,
+                                       index < m_sections.size() ? m_sections.at(index).lineGridPitch : 0);
+    }
+    if (block.length() == 1) {
+        const QTextCursor cursor(block);
+        if (const auto *table = cursor.currentTable()) {
+            const auto cell = table->cellAt(cursor);
+            if (cell.format().boolProperty(TableHideEndMark) && cell.lastCursorPosition().block() == block) {
+                format.setLineHeight(0, QTextBlockFormat::FixedHeight);
+                format.setTopMargin(0);
+                format.setBottomMargin(0);
+            }
+        }
+    }
     if (format.boolProperty(DocumentBlock::ContextualSpacing)) {
         if (isSameParagraphStyle(block.previous(), block))
             format.setTopMargin(0);
@@ -259,8 +291,7 @@ QTextBlockFormat DocumentLayout::displayBlockFormat(const QTextBlock &block, qre
     }
     const int characters = format.intProperty(DocumentBlock::FirstLineChars);
     if (characters != 0) {
-        const auto font = block.charFormat().font().resolve(m_body.defaultFont());
-        const qreal em = font.pixelSize() > 0 ? font.pixelSize() : font.pointSizeF() * m_device.logicalDpiY() / 72;
+        const qreal em = WordFont::emSize(block.charFormat(), m_body.defaultFont(), m_device.logicalDpiY());
         format.setTextIndent(em * characters / 100);
     }
     if (bodyWidth > 0 && format.boolProperty(Reference::ContentsEntry)) {
@@ -285,6 +316,7 @@ void DocumentLayout::appendProjectedText(QTextCursor &cursor, const QTextBlock &
     const QFont defaultFont = m_body.defaultFont();
     const bool protectedBlock = DocumentBlock::isProtected(block);
     const MixedSpacing spacing(blockFormat);
+    const auto compression = WordFont::spacingControl(m_body);
     auto previous = CharacterKind::Other;
     QTextCharFormat previousEastAsianFormat;
     mapping.canPaintLines = block.isVisible() && !protectedBlock && !block.textList()
@@ -366,12 +398,13 @@ void DocumentLayout::appendProjectedText(QTextCursor &cursor, const QTextBlock &
         auto east = WordFont::displayFormat(source, true);
         east = east == display ? format : TableLayout::fitCellGlyphs(east, text, cellWidth, defaultFont, m_device);
         const bool separateFonts = east != format;
+        const bool eastAsianHint = source.stringProperty(DocumentBlock::FontHint) == u"eastAsia";
         int start = 0;
         bool eastAsianRun = false;
         for (int node = span.firstWord; node >= 0 && node < span.afterLastWord; node = mapping.words.word(node).next) {
             const auto &word = mapping.words.word(node);
             const int index = word.offset;
-            const auto kind = characterKind(word.character);
+            const auto kind = characterKind(word.character, eastAsianHint);
             if (kind == CharacterKind::Mark) {
                 if (index == 0 && isEastAsian(previous))
                     eastAsianRun = separateFonts;
@@ -382,7 +415,8 @@ void DocumentLayout::appendProjectedText(QTextCursor &cursor, const QTextBlock &
             const bool gap = spacing.between(previous, kind);
             if (gap || useEastAsianFont != eastAsianRun) {
                 if (index > start)
-                    cursor.insertText(text.mid(start, index - start), eastAsianRun ? east : format);
+                    WordFont::insertText(cursor, text.mid(start, index - start), eastAsianRun ? east : format,
+                                         compression, &m_device);
                 if (gap) {
                     // Keep the typographic space in the layout so edits and DOCX use the original offsets.
                     mapping.insertions.append({span.sourceOffset + index,
@@ -397,6 +431,12 @@ void DocumentLayout::appendProjectedText(QTextCursor &cursor, const QTextBlock &
             previous = kind;
         }
         if (start < text.size())
-            cursor.insertText(text.mid(start), eastAsianRun ? east : format);
+            WordFont::insertText(cursor, text.mid(start), eastAsianRun ? east : format, compression, &m_device);
+    }
+    if (cellWidth > 1 && mapping.canPaintLines && cursor.block().position() == startPosition
+        && blockFormat.alignment().testFlag(Qt::AlignJustify) && !blockFormat.textIndent()
+        && !compression.legacyMetrics && compression.mode != CharacterSpacingControl::None) {
+        // Leave room for Qt rounding the fractional table columns.
+        WordFont::fitJustifiedPunctuation(cursor, cellWidth - 0.5, m_device);
     }
 }

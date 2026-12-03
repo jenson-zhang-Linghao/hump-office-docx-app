@@ -25,9 +25,10 @@ public:
     explicit TableLayout(const QtTextGeometry &geometry) : m_geometry(geometry) {}
 
     // The preview result identifies the frame used for protected document positions.
-    QTextTable *appendPreview(QTextCursor &cursor, const Table &preview, qreal width, qreal pageBodyHeight);
+    QTextTable *appendPreview(QTextCursor &cursor, const Table &preview, qreal width, qreal pageBodyHeight,
+                              qreal sideMargin = 0);
     QTextTable *appendEditable(QTextCursor &cursor, const QTextTable &source, qreal width, qreal em,
-                               const CellWriter &writeCell) const;
+                               const CellWriter &writeCell, qreal sideMargin = 0) const;
     static std::unique_ptr<QTextDocument> copyEditableCell(const QTextTableCell &cell,
                                                           const QTextDocument &document, qreal textWidth);
     static std::unique_ptr<QTextDocument> createCellDocument(const QTextDocument &parent, qreal textWidth);

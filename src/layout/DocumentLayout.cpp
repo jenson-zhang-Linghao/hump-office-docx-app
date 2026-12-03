@@ -1,5 +1,6 @@
 #include "layout/DocumentLayout.h"
 #include "editor/qt/DocumentBlock.h"
+#include "editor/qt/DocumentAdapter.h"
 
 #include <QAbstractTextDocumentLayout>
 #include <QTextFrame>
@@ -208,14 +209,18 @@ void DocumentLayout::ensurePages(bool commitParagraph) const
         rebuildListLabels();
     struct SectionBoundary { int position; int section; };
     QList<SectionBoundary> boundaries{{0, 0}};
+    m_sectionStarts = {m_body.begin()};
     int section = 0;
-    bool requiresProjection = false;
+    const auto frame = m_body.rootFrame()->frameFormat();
+    bool requiresProjection = frame.intProperty(DocumentAdapter::CharacterSpacingControl) != 0;
     const bool oneCachedSection = m_sections.size() == 1 && !previousGroups.empty();
     for (auto block = oneCachedSection ? QTextBlock() : m_body.begin(); block.isValid(); block = block.next()) {
         if (!requiresProjection && needsSectionProjection(block))
             requiresProjection = true;
-        if (DocumentBlock::endsSection(block) && block.next().isValid() && section + 1 < m_sections.size())
+        if (DocumentBlock::endsSection(block) && block.next().isValid() && section + 1 < m_sections.size()) {
+            m_sectionStarts.append(block.next());
             boundaries.append({block.next().position(), ++section});
+        }
     }
 
     QList<int> firstBoundaries{0};
@@ -229,7 +234,6 @@ void DocumentLayout::ensurePages(bool commitParagraph) const
     firstBoundaries.append(int(boundaries.size()));
 
     const bool hasEditableTables = !m_body.rootFrame()->childFrames().isEmpty();
-    const auto frame = m_body.rootFrame()->frameFormat();
     const QMarginsF sourceMargins(frame.leftMargin(), frame.topMargin(), frame.rightMargin(), frame.bottomMargin());
     qreal top = 0;
     for (int i = 0; i + 1 < firstBoundaries.size(); ++i) {
@@ -258,6 +262,7 @@ void DocumentLayout::ensurePages(bool commitParagraph) const
         if (cached && cached->start == startPosition && cached->end == endPosition && cached->layout) {
             group = std::move(*cached);
             group.firstPage = int(m_pages.size());
+            resetSplitTablePadding(group);
         } else if (m_showEditingMarks || !m_body.isLayoutEnabled() || m_geometry.needsConversion() || requiresProjection || !m_listLabels.isEmpty()
             || hasEditableTables || !m_tables.isEmpty()
             || firstBoundaries.size() > 2 || geometry.paper != m_body.pageSize() || geometry.margins != sourceMargins)

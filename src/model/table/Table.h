@@ -15,6 +15,8 @@ inline constexpr int TableCellHeightRule = QTextFormat::UserProperty + 39;
 inline constexpr int TableAutoFitMode = QTextFormat::UserProperty + 40;
 inline constexpr int TableCellMinimumHeight = QTextFormat::UserProperty + 22;
 inline constexpr int TableFloatingPlacement = QTextFormat::UserProperty + 56;
+inline constexpr int TableSplitTopPadding = QTextFormat::UserProperty + 59;
+inline constexpr int TableHideEndMark = QTextFormat::UserProperty + 63;
 
 enum class TableRowHeightRule { Auto, Minimum, Exact };
 

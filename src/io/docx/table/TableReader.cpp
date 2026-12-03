@@ -11,11 +11,15 @@ using namespace Qt::StringLiterals;
 static QTextLength tableLength(const QDomElement &element)
 {
     const auto type = attr(element, u"type");
-    const int value = integer(element, u"w", 0);
-    if (type == u"pct" && value > 0)
-        return QTextLength(QTextLength::PercentageLength, value / 50.0);
-    if ((type == u"dxa" || type.isEmpty()) && value > 0)
-        return QTextLength(QTextLength::FixedLength, value * Twip);
+    if (type == u"pct") {
+        const qreal percent = tablePercentage(element, u"w");
+        if (percent > 0)
+            return QTextLength(QTextLength::PercentageLength, percent);
+    } else if (type == u"dxa" || type.isEmpty()) {
+        const qreal width = twips(element, u"w");
+        if (width > 0)
+            return QTextLength(QTextLength::FixedLength, width * Twip);
+    }
     return {};
 }
 
@@ -45,6 +49,15 @@ static QDomElement tableEdge(const QDomElement &parent, QStringView edge)
             return logical;
     }
     return child(parent, edge);
+}
+
+static qreal marginTwips(const QDomElement &margins, QStringView side, qreal inherited)
+{
+    const auto edge = tableEdge(margins, side);
+    const auto type = attr(edge, u"type");
+    if (type == u"nil")
+        return 0;
+    return type.isEmpty() || type == u"dxa" ? twips(edge, u"w", inherited) : inherited;
 }
 
 static void setTableCellBorder(QTextTableCellFormat &format, int edge, const QDomElement &border)
@@ -78,16 +91,41 @@ static Table readTable(const QDomElement &element, const Styles &styles, const Q
             continue;
         if (result.columns.size() == MaxTableColumns)
             return {};
-        result.columns.append(TableColumn{qMax(0, integer(column, u"w", 0)) * Twip, {}});
+        result.columns.append(TableColumn{qMax(0.0, twips(column, u"w")) * Twip, {}});
     }
     result.styleId = attr(child(properties, u"tblStyle"), u"val");
+    QList<QDomElement> inherited;
+    QSet<QString> seen;
+    for (auto id = result.styleId; !id.isEmpty() && !seen.contains(id);) {
+        seen.insert(id);
+        const auto style = styles.byId.value(id);
+        if (attr(style, u"type") != u"table")
+            break;
+        inherited.prepend(child(style, u"tblPr"));
+        id = attr(child(style, u"basedOn"), u"val");
+    }
+    const auto property = [&](QStringView name) {
+        auto node = child(properties, name);
+        for (auto layer = inherited.crbegin(); node.isNull() && layer != inherited.crend(); ++layer)
+            node = child(*layer, name);
+        return node;
+    };
+    const auto borderFor = [&](QStringView edge) {
+        auto node = tableEdge(child(properties, u"tblBorders"), edge);
+        for (auto layer = inherited.crbegin(); node.isNull() && layer != inherited.crend(); ++layer)
+            node = tableEdge(child(*layer, u"tblBorders"), edge);
+        return node;
+    };
     const auto tableMargins = child(properties, u"tblCellMar");
-    const auto tableBorders = child(properties, u"tblBorders");
-    const auto alignment = attr(child(properties, u"jc"), u"val");
+    const auto alignment = attr(property(u"jc"), u"val");
     result.format.setAlignment(alignment == u"center" ? Qt::AlignHCenter
         : alignment == u"right" || alignment == u"end" ? Qt::AlignRight : Qt::AlignLeft);
-    result.format.setWidth(tableLength(child(properties, u"tblW")));
-    result.indent = tableLength(child(properties, u"tblInd"));
+    result.format.setWidth(tableLength(property(u"tblW")));
+    const auto indent = property(u"tblInd");
+    if (const auto type = attr(indent, u"type"); !indent.isNull() && (type == u"dxa" || type.isEmpty()))
+        result.indent = QTextLength(QTextLength::FixedLength, qBound(-31680.0, twips(indent, u"w"), 31680.0) * Twip);
+    if (attr(property(u"tblLayout"), u"type") == u"fixed")
+        result.format.setProperty(TableAutoFitMode, false);
     const auto position = child(properties, u"tblpPr");
     if (position.hasAttributes()) {
         const auto x = tableAxis(position, true);
@@ -105,6 +143,7 @@ static Table readTable(const QDomElement &element, const Styles &styles, const Q
     using CellIndex = QPair<int, qsizetype>;
     QHash<int, CellIndex> verticalMerges;
     QList<QList<QDomElement>> cellProperties;
+    QList<QDomElement> rowMargins;
     int cellCount = 0;
     for (auto row = element.firstChildElement(); !row.isNull(); row = row.nextSiblingElement()) {
         if (!isWord(row, u"tr"))
@@ -114,7 +153,7 @@ static Table readTable(const QDomElement &element, const Styles &styles, const Q
         const auto rowHeight = child(rowProperties, u"trHeight");
         const auto rule = attr(rowHeight, u"hRule");
         TableRow parsedRow;
-        parsedRow.height = qBound(0, integer(rowHeight, u"val", 0), 31680) * Twip;
+        parsedRow.height = qBound(0.0, twips(rowHeight, u"val"), 31680.0) * Twip;
         if (parsedRow.height > 0 && rule == u"exact")
             parsedRow.heightRule = TableRowHeightRule::Exact;
         else if (parsedRow.height > 0 && rule == u"atLeast")
@@ -156,6 +195,8 @@ static Table readTable(const QDomElement &element, const Styles &styles, const Q
                 const auto shade = wordColor(attr(child(cellPr, u"shd"), u"fill"));
                 if (shade.isValid())
                     entry.format.setBackground(shade);
+                if (enabled(child(cellPr, u"hideMark")))
+                    entry.format.setProperty(TableHideEndMark, true);
                 const auto vertical = attr(child(cellPr, u"vAlign"), u"val");
                 if (vertical == u"center")
                     entry.format.setVerticalAlignment(QTextCharFormat::AlignMiddle);
@@ -199,6 +240,7 @@ static Table readTable(const QDomElement &element, const Styles &styles, const Q
             return {};
         result.rows.append(std::move(parsedRow));
         cellProperties.append(std::move(parsedProperties));
+        rowMargins.append(child(child(row, u"tblPrEx"), u"tblCellMar"));
         verticalMerges = std::move(continued);
     }
     if (!cellCount || result.columns.isEmpty())
@@ -207,22 +249,33 @@ static Table readTable(const QDomElement &element, const Styles &styles, const Q
     result.format.setBorderCollapse(true);
     result.format.setBorder(0);
     constexpr std::array<QStringView, 4> edges{u"top", u"right", u"bottom", u"left"};
+    constexpr std::array defaultMargins{0, 108, 0, 108};
+    std::array<qreal, 4> tablePadding;
+    for (size_t side = 0; side < edges.size(); ++side) {
+        qreal padding = defaultMargins[side];
+        for (const auto &layer : inherited)
+            padding = marginTwips(child(layer, u"tblCellMar"), edges[side], padding);
+        tablePadding[side] = marginTwips(tableMargins, edges[side], padding);
+    }
     for (qsizetype row = 0; row < result.rows.size(); ++row) {
+        const auto &margins = rowMargins.at(row);
+        std::array<qreal, 4> rowPadding;
+        for (size_t side = 0; side < edges.size(); ++side)
+            rowPadding[side] = marginTwips(margins, edges[side], tablePadding[side]);
         auto &cells = result.rows[row].cells;
         for (qsizetype i = 0; i < cells.size(); ++i) {
             auto &cell = cells[i];
             if (row < result.headerRows && row + cell.rowSpan > result.headerRows)
                 result.headerRows = 0;
-            const auto margins = child(cellProperties.at(row).at(i), u"tcMar");
+            const auto cellMargins = child(cellProperties.at(row).at(i), u"tcMar");
             const auto border = child(cellProperties.at(row).at(i), u"tcBorders");
-            const auto padding = [&](QStringView edge, int fallback) {
-                const int inherited = integer(tableEdge(tableMargins, edge), u"w", fallback);
-                return qBound(0, integer(tableEdge(margins, edge), u"w", inherited), 1440) * Twip;
+            const auto cellPadding = [&](size_t side) {
+                return qBound(0.0, marginTwips(cellMargins, edges[side], rowPadding[side]), 1440.0) * Twip;
             };
-            cell.format.setTopPadding(padding(u"top", 0));
-            cell.format.setBottomPadding(padding(u"bottom", 0));
-            cell.format.setLeftPadding(padding(u"left", 108));
-            cell.format.setRightPadding(padding(u"right", 108));
+            cell.format.setTopPadding(cellPadding(0));
+            cell.format.setRightPadding(cellPadding(1));
+            cell.format.setBottomPadding(cellPadding(2));
+            cell.format.setLeftPadding(cellPadding(3));
             const std::array outer{
                 row == 0, cell.column + cell.columnSpan == result.columns.size(),
                 row + cell.rowSpan == result.rows.size(), cell.column == 0
@@ -230,7 +283,7 @@ static Table readTable(const QDomElement &element, const Styles &styles, const Q
             for (int edge = 4; edge < 6; ++edge) {
                 auto diagonal = child(border, CellBorders::Names[edge]);
                 if (diagonal.isNull())
-                    diagonal = child(tableBorders, CellBorders::Names[edge]);
+                    diagonal = borderFor(CellBorders::Names[edge]);
                 if (!diagonal.isNull()) {
                     QTextTableCellFormat panel;
                     setTableCellBorder(panel, 0, diagonal);
@@ -240,8 +293,7 @@ static Table readTable(const QDomElement &element, const Styles &styles, const Q
             for (int edge = 0; edge < 4; ++edge) {
                 auto side = tableEdge(border, edges[edge]);
                 if (side.isNull())
-                    side = outer[edge] ? tableEdge(tableBorders, edges[edge])
-                        : child(tableBorders, edge % 2 == 0 ? u"insideH" : u"insideV");
+                    side = borderFor(outer[edge] ? edges[edge] : edge % 2 == 0 ? u"insideH" : u"insideV");
                 setTableCellBorder(cell.format, edge, side);
             }
         }
@@ -270,7 +322,7 @@ bool isEditableTable(const QDomElement &element, const Table &table, const Style
         if (!isWord(row, u"tr") || rowIndex >= table.rows.size())
             return false;
         const auto &sourceRow = table.rows.at(rowIndex);
-        if (sourceRow.keepOnPage && (!inBody || sourceRow.heightRule != TableRowHeightRule::Auto))
+        if (sourceRow.keepOnPage && (!inBody || sourceRow.heightRule == TableRowHeightRule::Minimum))
             return false;
         const auto &gridRow = grid->at(rowIndex);
         qsizetype cellIndex = 0;
